@@ -1,4 +1,4 @@
-#Tested on Windows 11 25H2
+#Tested on Ubuntu 24.04 LTS
 from datetime import datetime, timedelta
 import re
 import html
@@ -26,7 +26,7 @@ QHBoxLayout, QPushButton, QTextEdit, QLineEdit,
 QComboBox, QLabel, QDialog, QMessageBox, QSplitter,
 QGroupBox, QCheckBox, QListWidget, QListWidgetItem,
 QTabWidget, QFormLayout, QSpinBox, QDateTimeEdit,
-QMenu, QRadioButton, QProgressBar)
+QMenu, QRadioButton, QProgressBar, QSizePolicy)
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QDateTime
 from PyQt6.QtGui import QAction, QFont, QPalette, QIcon, QPixmap
 #==================================================================================================
@@ -4068,7 +4068,7 @@ def _v2_user_agent() -> str:
             return str(ua)
     except Exception:
         pass
-    return f"BobcatProxy/3.2 ({platform.system()})"
+    return f"BobcatProxy/3.3 ({platform.system()})"
 
 
 def _v2_fetch_provider(url: str, timeout: int = 30) -> str:
@@ -5756,7 +5756,7 @@ class XrayClient(QMainWindow):
         self._net_tasks = set()
         self._updating_sub_urls = set()
         self._geo_update_running = False
-        self.setWindowTitle(fix_emojis("Bobcat Proxy 3.2 - Прокси отключен"))
+        self.setWindowTitle(fix_emojis("Bobcat Proxy 3.3 pre1 - Прокси отключен"))
         self.setFont(QFont("Arial"))
         self.setMinimumSize(950, 700)
 
@@ -5856,7 +5856,7 @@ class XrayClient(QMainWindow):
             self.version_label.setText(fix_emojis(full_text))
         is_active = bool(self.xray_thread and self.xray_thread.isRunning())
         state = "ВКЛЮЧЕН" if is_active else "Прокси отключен"
-        self.setWindowTitle(fix_emojis(f"Bobcat Proxy 3.2 - {state}"))
+        self.setWindowTitle(fix_emojis(f"Bobcat Proxy 3.3 pre1 - {state}"))
         return XRAY_VERSION
 
     def _setup_icon(self, theme: str):
@@ -6281,7 +6281,7 @@ class XrayClient(QMainWindow):
             data = {
                 "hwid": hwid,
                 "client": "BobcatProxy",
-                "version": "3.2",
+                "version": "3.3",
                 "timestamp": datetime.now().isoformat()
             }
             json_data = json.dumps(data).encode('utf-8')
@@ -6540,8 +6540,12 @@ class XrayClient(QMainWindow):
         json_import_layout.addWidget(self.btn_import_json)
         keys_layout.addLayout(json_import_layout)
 
-        # НОВОЕ: Панель фильтрации и сортировки
-        filter_sort_layout = QHBoxLayout()
+        # Панель фильтрации и сортировки: чекбокс + комбобокс в одну строку,
+        # размещается справа от виджета с вкладками
+        self.filter_container = QWidget()
+        filter_sort_layout = QHBoxLayout(self.filter_container)
+        filter_sort_layout.setContentsMargins(0, 0, 0, 0)
+        filter_sort_layout.setSpacing(8)
         self.chk_only_working = QCheckBox(fix_emojis("🟢 Только рабочие"))
         self.chk_only_working.setToolTip(fix_emojis("Показывать в списке только серверы, прошедшие проверку"))
         self.chk_only_working.stateChanged.connect(self.refresh_keys_list)
@@ -6553,9 +6557,20 @@ class XrayClient(QMainWindow):
         self.sort_combo.setToolTip(fix_emojis("Сортировка списка серверов"))
         self.sort_combo.currentIndexChanged.connect(self.refresh_keys_list)
         filter_sort_layout.addWidget(self.sort_combo)
-        filter_sort_layout.addStretch()
-        keys_layout.addLayout(filter_sort_layout)
+        # Чекбокс не сжимается; комбобокс сортировки может ужиматься при нехватке места
+        self.chk_only_working.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.sort_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.sort_combo.setMinimumContentsLength(10)
+        self.sort_combo.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.filter_container.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
 
+        # Фильтры находятся в правом углу строки заголовков самого QTabWidget:
+        # заголовки вкладок слева, фильтры справа на той же линии, а содержимое
+        # вкладок занимает всю ширину и не "зажимается" фильтрами
+        self.keys_tabs.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.keys_tabs.tabBar().setUsesScrollButtons(False)
+        self.keys_tabs.tabBar().setElideMode(Qt.TextElideMode.ElideNone)
+        self.keys_tabs.setCornerWidget(self.filter_container, Qt.Corner.TopRightCorner)
         keys_layout.addWidget(self.keys_tabs)
         # статус должен соответствовать реально активной вкладке/комбобоксу
         self.keys_tabs.currentChanged.connect(lambda _i: self._update_status_info())
@@ -6872,7 +6887,7 @@ class XrayClient(QMainWindow):
         doh_status = "включён" if doh_settings.get("enabled") else "выключен"
         QMessageBox.information(
             self, fix_emojis("О программе"),
-            fix_emojis(f"Bobcat Proxy 3.2   \n\n"
+            fix_emojis(f"Bobcat Proxy 3.3 pre1   \n\n"
                        f"Клиент для Xray-core с поддержкой:\n"
                        f"• VLESS/VMess/Trojan\n"
                        f"• Hysteria / Hysteria2\n"
@@ -8048,7 +8063,7 @@ class XrayClient(QMainWindow):
         if is_active:
             self.btn_power.setText(fix_emojis("ВЫКЛЮЧИТЬ"))
             self.btn_power.setStyleSheet(self.btn_power_off_style)
-            self.setWindowTitle(fix_emojis("Bobcat Proxy 3.2 - ВКЛЮЧЕН"))
+            self.setWindowTitle(fix_emojis("Bobcat Proxy 3.3 pre1 - ВКЛЮЧЕН"))
             self.key_selector_all.setEnabled(False)
             self.key_selector_manual.setEnabled(False)
             self.key_selector_sub.setEnabled(False)
@@ -8070,7 +8085,7 @@ class XrayClient(QMainWindow):
                 QPushButton { background-color:#00F267;color:white;border-radius:75px;
                     font-size:20px;font-weight:bold;border:4px solid #27ae60; }
                 QPushButton:hover { background-color:#27ae60; }""")
-            self.setWindowTitle(fix_emojis("Bobcat Proxy 3.2 - Прокси отключен"))
+            self.setWindowTitle(fix_emojis("Bobcat Proxy 3.3 pre1 - Прокси отключен"))
             self.key_selector_all.setEnabled(True)
             self.key_selector_manual.setEnabled(True)
             self.key_selector_sub.setEnabled(True)
