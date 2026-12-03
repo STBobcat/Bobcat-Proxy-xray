@@ -1,4 +1,4 @@
-#Tested on Ubuntu 24.04 LTS
+# не тестировалась вообще 
 from datetime import datetime, timedelta
 import re
 import html
@@ -554,6 +554,8 @@ HTTP_SERVER_TEST = "https://raw.githubusercontent.com/STBobcat/Bobcat-Proxy-xray
 LOCAL_PROXY_HOST = "127.0.0.1"
 LOCAL_PROXY_PORT = 25443
 DEFAULT_UPDATE_INTERVAL = 3600
+# Пометка для ключей, которых больше нет в подписке (флаг key['removed_from_sub'])
+REMOVED_FROM_SUB_SUFFIX = " (Больше нет в подписке)"
 MIN_UPDATE_INTERVAL = 300
 DEFAULT_UPDATE_VIA_PROXY = False
 
@@ -4193,6 +4195,7 @@ class SubscriptionManager:
         self.subs_path = subs_path
         self.keys = self._load_keys()
         self.subscriptions = self._load_subscriptions()
+        self.last_removed_count = 0   # сколько ключей пометили «нет в подписке» при последнем обновлении
 
     def _load_keys(self) -> list:
         raw = load_json_file(self.keys_path, [])
@@ -4289,8 +4292,11 @@ class SubscriptionManager:
         for key_str in key_strings:
             normalized = normalize_key(key_str)
             if normalized in existing_keys:
-                existing_keys[normalized]["key"] = key_str
-                existing_keys[normalized]["updated"] = datetime.now().isoformat()
+                k = existing_keys[normalized]
+                k["key"] = key_str
+                k["updated"] = datetime.now().isoformat()
+                # ключ снова есть в подписке — снимаем пометку
+                k.pop("removed_from_sub", None)
             else:
                 if any(normalize_key(k["key"]) == normalized for k in self.keys):
                     continue
@@ -4302,16 +4308,21 @@ class SubscriptionManager:
                     "id": str(uuid.uuid4())[:8]
                 })
                 count += 1
-        keys_to_keep = []
+        # Ключи, пропавшие из подписки, не удаляем, а помечаем флагом
         normalized_new_keys = {normalize_key(ks) for ks in key_strings}
+        removed = 0
         for k in self.keys:
             if k.get("sub_url") == sub_url and normalize_key(k["key"]) not in normalized_new_keys:
-                continue
-            keys_to_keep.append(k)
-        self.keys = keys_to_keep
+                if not k.get("removed_from_sub"):
+                    k["removed_from_sub"] = True
+                    removed += 1
+        self.last_removed_count = removed
         for sub in self.subscriptions:
             if sub["url"] == sub_url:
-                sub["key_count"] = len([k for k in self.keys if k.get("sub_url") == sub_url])
+                # считаем только актуальные ключи
+                sub["key_count"] = len([k for k in self.keys
+                                        if k.get("sub_url") == sub_url
+                                        and not k.get("removed_from_sub")])
                 sub["last_update"] = datetime.now().isoformat()
                 break
         self._save_keys()
@@ -5947,6 +5958,12 @@ class XrayClient(QMainWindow):
 
     # ИЗМЕНЕНО: добавлены иконки статусов 🟢/🔴/⚪
     def _format_key_display(self, key_data: dict, index: int, mode: Optional[str] = None) -> str:
+        text = self._format_key_display_base(key_data, index, mode)
+        if key_data.get("removed_from_sub"):
+            text += REMOVED_FROM_SUB_SUFFIX
+        return text
+
+    def _format_key_display_base(self, key_data: dict, index: int, mode: Optional[str] = None) -> str:
         key = key_data["key"]
         source_icon = "📡" if key_data.get("source") == "subscription" else "✋"
 
@@ -7011,6 +7028,8 @@ class XrayClient(QMainWindow):
             combo.addItem(display_text)
             combo.setItemData(i, key_data["id"], Qt.ItemDataRole.UserRole)
             tooltip = key_data["key"][:500] + "..." if len(key_data["key"]) > 500 else key_data["key"]
+            if key_data.get("removed_from_sub"):
+                tooltip = "⚠️ Этого конфига больше нет в подписке\n" + tooltip
             combo.setItemData(i, tooltip, Qt.ItemDataRole.ToolTipRole)
         if saved_id:
             for i in range(combo.count()):
@@ -7099,7 +7118,7 @@ class XrayClient(QMainWindow):
             QMessageBox.warning(self, fix_emojis("Внимание"), fix_emojis("Нет выбранного ключа!"))
             return
         preview = key_data["key"][:30] + "..." if len(key_data["key"]) > 30 else key_data["key"]
-        if key_data.get("source") == "subscription":
+        if key_data.get("source") == "subscription" and not key_data.get("removed_from_sub"):
             reply = QMessageBox.question(
                 self, fix_emojis("Подтверждение"),
                 fix_emojis(f"Удалить ключ?\n{preview}\n\n"
@@ -7458,6 +7477,9 @@ class XrayClient(QMainWindow):
             if valid_keys:
                 count = self.sub_manager.add_keys_from_subscription(url, valid_keys)
                 self.append_log(fix_emojis(f"✅ {sub.get('name', 'Подписка')}: +{count} новых, всего: {len(valid_keys)}"))
+                removed = getattr(self.sub_manager, "last_removed_count", 0)
+                if removed:
+                    self.append_log(fix_emojis(f"⚠️ Пропало из подписки: {removed} (оставлены с пометкой)"))
                 self.refresh_keys_list()
             else:
                 self.append_log(fix_emojis(f"⚠️ Не удалось распознать формат данных от сервера"))
