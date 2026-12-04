@@ -1,4 +1,4 @@
-# не тестировалась вообще 
+# Протестировано на Ubuntu 24.04 LTS ( функционал пока сыроват так как сохраняет все серверы выкинутые из подписки а не выбранный ) 
 from datetime import datetime, timedelta
 import re
 import html
