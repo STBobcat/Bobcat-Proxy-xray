@@ -1,4 +1,4 @@
-# Протестировано на Ubuntu 24.04 LTS ( функционал пока сыроват так как сохраняет все серверы выкинутые из подписки а не выбранный ) 
+# тестируется  
 from datetime import datetime, timedelta
 import re
 import html
@@ -4196,6 +4196,9 @@ class SubscriptionManager:
         self.keys = self._load_keys()
         self.subscriptions = self._load_subscriptions()
         self.last_removed_count = 0   # сколько ключей пометили «нет в подписке» при последнем обновлении
+        self.last_deleted_count = 0   # сколько ключей автоматически удалено при последнем обновлении
+        self.protected_ids = frozenset()   # id ключей, выбранных пользователем (GUI обновляет этот набор)
+        self._migrate_was_started()
 
     def _load_keys(self) -> list:
         raw = load_json_file(self.keys_path, [])
@@ -4285,6 +4288,34 @@ class SubscriptionManager:
         self._save_keys()
         return True
 
+    def _migrate_was_started(self):
+        """Разово: ключи, уже помеченные removed_from_sub до появления was_started, считаем
+        запускавшимися, чтобы первое обновление после апдейта их не удалило."""
+        changed = False
+        for k in self.keys:
+            if k.get("removed_from_sub") and "was_started" not in k:
+                k["was_started"] = True
+                changed = True
+        if changed:
+            self._save_keys()
+
+    def mark_as_started(self, key_id: str) -> bool:
+        """Запоминает, что к ключу подключались (или пинговали). Вызывать из toggle_proxy."""
+        for k in self.keys:
+            if k.get("id") == key_id:
+                if not k.get("was_started"):
+                    k["was_started"] = True
+                    k["first_started"] = datetime.now().isoformat()
+                k["last_started"] = datetime.now().isoformat()
+                self._save_keys()
+                return True
+        return False
+
+    def set_protected_ids(self, ids):
+        """Id ключей, которые нельзя автоудалять (выбраны в UI). Подмена целиком, поэтому
+        безопасно читать из фонового потока автообновления."""
+        self.protected_ids = frozenset(i for i in ids if i)
+
     def add_keys_from_subscription(self, sub_url: str, key_strings: list) -> int:
         count = 0
         existing_keys = {normalize_key(k["key"]): k for k in self.keys
@@ -4308,15 +4339,31 @@ class SubscriptionManager:
                     "id": str(uuid.uuid4())[:8]
                 })
                 count += 1
-        # Ключи, пропавшие из подписки, не удаляем, а помечаем флагом
+        # Ключи, пропавшие из подписки:
+        #   был запущен ИЛИ выбран пользователем -> остаётся с пометкой removed_from_sub
+        #   иначе -> удаляется автоматически
         normalized_new_keys = {normalize_key(ks) for ks in key_strings}
+        protected = self.protected_ids
         removed = 0
+        kept = []
+        deleted = 0
         for k in self.keys:
-            if k.get("sub_url") == sub_url and normalize_key(k["key"]) not in normalized_new_keys:
+            gone = (k.get("sub_url") == sub_url
+                    and normalize_key(k["key"]) not in normalized_new_keys)
+            if not gone:
+                kept.append(k)
+                continue
+            if k.get("was_started") or k.get("id") in protected:
                 if not k.get("removed_from_sub"):
                     k["removed_from_sub"] = True
                     removed += 1
+                kept.append(k)
+            else:
+                deleted += 1
+        if deleted:
+            self.keys = kept   # новый список целиком: GUI-поток не увидит полусобранное состояние
         self.last_removed_count = removed
+        self.last_deleted_count = deleted
         for sub in self.subscriptions:
             if sub["url"] == sub_url:
                 # считаем только актуальные ключи
@@ -4518,6 +4565,7 @@ class LatencyMonitor(QThread):
 class SubscriptionUpdateWorker(QThread):
     log_signal = pyqtSignal(str)
     progress_signal = pyqtSignal(str, int, int)
+    keys_changed = pyqtSignal()   # ключи изменились: GUI должен перестроить комбобоксы
     finished_signal = pyqtSignal(bool, str)
 
     def __init__(self, sub_manager: SubscriptionManager, parent_window=None):
@@ -4681,6 +4729,12 @@ class SubscriptionUpdateWorker(QThread):
             valid_keys, recognized = self._parse_subscription_data(data)
             if valid_keys:
                 count = self.sub_manager.add_keys_from_subscription(url, valid_keys)
+                gone = self.sub_manager.last_removed_count
+                deleted = self.sub_manager.last_deleted_count
+                if gone or deleted:
+                    self.log_signal.emit(fix_emojis(
+                        f"🧹 '{sub.get('name', '')}': помечено «нет в подписке»: {gone}, удалено: {deleted}"))
+                self.keys_changed.emit()   # поток -> GUI (queued connection)
                 return True, f"Обновлено: {count} новых ключей, всего: {sub.get('key_count', len(valid_keys))}"
             else:
                 if recognized:
@@ -6944,7 +6998,15 @@ class XrayClient(QMainWindow):
         self._update_status_info()
 
     # ИЗМЕНЕНО: теперь использует _get_selected_key_data
+    def _sync_protected_ids(self):
+        """Передаёт менеджеру id выбранного ключа: его нельзя автоудалять при обновлении подписки."""
+        if not hasattr(self, "keys_tabs"):
+            return
+        key_data = self._get_selected_key_data()
+        self.sub_manager.set_protected_ids([key_data.get("id")] if key_data else [])
+
     def _update_status_info(self):
+        self._sync_protected_ids()   # вызывается при любой смене выбора / вкладки / refresh
         if not hasattr(self, 'status_info'):
             return
         key_data = self._get_selected_key_data()
@@ -7423,6 +7485,7 @@ class XrayClient(QMainWindow):
         send_hwid = sub.get("send_hwid", True)
         hwid_status = "🔑 с HWID" if send_hwid else "🚫 без HWID"
         self.append_log(fix_emojis(f"🔄 Обновление: {sub.get('name', sub['url'])} {hwid_status}"))
+        self._sync_protected_ids()   # актуальный выбор перед обновлением
         # состояние, зависящее от GUI/потоков, читаем здесь, в главном потоке
         use_proxy = load_update_via_proxy_settings()
         proxy_running = is_proxy_running(self)
@@ -7480,6 +7543,9 @@ class XrayClient(QMainWindow):
                 removed = getattr(self.sub_manager, "last_removed_count", 0)
                 if removed:
                     self.append_log(fix_emojis(f"⚠️ Пропало из подписки: {removed} (оставлены с пометкой)"))
+                deleted = getattr(self.sub_manager, "last_deleted_count", 0)
+                if deleted:
+                    self.append_log(fix_emojis(f"🧹 Автоочистка: удалено {deleted} неиспользованных ключей"))
                 self.refresh_keys_list()
             else:
                 self.append_log(fix_emojis(f"⚠️ Не удалось распознать формат данных от сервера"))
@@ -7495,6 +7561,7 @@ class XrayClient(QMainWindow):
             return
         self.sub_update_worker = SubscriptionUpdateWorker(self.sub_manager, self)
         self.sub_update_worker.log_signal.connect(self.append_log)
+        self.sub_update_worker.keys_changed.connect(self.refresh_keys_list)
         self.sub_update_worker.progress_signal.connect(
             lambda name, cur, total: self.append_log(fix_emojis(f"⏳ {name}: {cur}/{total}")))
         self.sub_update_worker.start()
@@ -8054,6 +8121,7 @@ class XrayClient(QMainWindow):
             self.xray_thread.log_signal.connect(self.append_log)
             self.xray_thread.finished_signal.connect(self.on_xray_finished)
             self.xray_thread.start()
+            self.sub_manager.mark_as_started(key_data["id"])   # был запущен -> не автоудаляется
             self.append_log(fix_emojis("🔍 Монитор задержки: старт"))
             self.latency_monitor = LatencyMonitor(LOCAL_PROXY_HOST, LOCAL_PROXY_PORT)
             self.latency_monitor.warning_signal.connect(self.append_log)
