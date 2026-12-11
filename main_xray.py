@@ -1,4 +1,4 @@
-# тестируется  
+# тестировалась на Ubuntu 24.04 LTS
 from datetime import datetime, timedelta
 import re
 import html
@@ -356,121 +356,151 @@ def _get_freebsd_os_version() -> str:
         pass
     return platform.platform()
 
-def get_hwid() -> str:
-    """Генерирует HWID на основе уникальных характеристик устройства."""
-    system = platform.system()
+# ---- Device details (порт DeviceDetailsHelper.cpp из Throne) ----
+# HWID = сырой machine-id (без хеширования), как у Throne. Структура:
+#   hwid / os / os_version / model  ->  x-hwid / x-device-os / x-ver-os / x-device-model
+_DEVICE_DETAILS_CACHE = None
+_DEVICE_DETAILS_LOCK = threading.Lock()
+
+def _is_machine_id(value: str) -> bool:
+    """Формат machine-id: ровно 32 hex-символа (пустой файл и 'uninitialized' не подходят)."""
+    return len(value) == 32 and all(c in "0123456789abcdefABCDEF" for c in value)
+
+def _read_machine_id_file(path: str) -> str:
     try:
-        if system == 'Windows':
-            import winreg
-            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
-            product_name, _ = winreg.QueryValueEx(key, "ProductName")
+        with open(path, 'r', encoding='utf-8') as f:
+            value = f.read(256).strip()
+        return value if _is_machine_id(value) else ""
+    except Exception:
+        return ""
+
+def _persisted_device_id() -> str:
+    """Unix без годного machine-id: сгенерированный ID хранится в <DATA_DIR>/hwid (только владелец),
+    чтобы x-hwid не менялся между запусками. Если записать нельзя — лучше не слать ничего,
+    чем считать каждый запуск новым устройством."""
+    path = os.path.join(DATA_DIR, "hwid")
+    existing = ""
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            existing = f.read(256).strip()
+    except Exception:
+        pass
+    if _is_machine_id(existing):
+        return existing
+    new_id = uuid.uuid4().hex
+    try:
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(new_id + "\n")
+        os.replace(tmp, path)
+        return new_id
+    except Exception:
+        return ""
+
+def _macos_platform_uuid() -> str:
+    try:
+        r = subprocess.run(['ioreg', '-rd1', '-c', 'IOPlatformExpertDevice'],
+                           capture_output=True, text=True, timeout=5)
+        for line in r.stdout.splitlines():
+            if 'IOPlatformUUID' in line:
+                return line.split('=', 1)[-1].strip().strip('"')
+    except Exception:
+        pass
+    return ""
+
+def _windows_reg(subkey: str, name: str) -> str:
+    try:
+        import winreg
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey)
+        try:
+            return str(winreg.QueryValueEx(key, name)[0]).strip()
+        finally:
             winreg.CloseKey(key)
-            os_version = product_name.strip()
-        elif system == 'Linux':
-            try:
-                with open('/etc/os-release', 'r') as f:
-                    for line in f:
-                        if line.startswith('PRETTY_NAME='):
-                            os_version = line.split('=', 1)[1].strip().strip('"')
-                            break
-                    else:
-                        os_version = platform.platform()
-            except Exception:
-                os_version = platform.platform()
-        elif system == 'FreeBSD':
-            # FreeBSD: отдельная ветка определения версии ОС
-            os_version = _get_freebsd_os_version()
-        else:
-            os_version = platform.platform()
     except Exception:
-        os_version = platform.platform()
+        return ""
 
-    # FreeBSD: platform.machine() даёт amd64 / arm64 / i386 — все уже покрыты маппингом ниже
-    arch = platform.machine().lower()
-    if arch in ('x86_64', 'amd64'):
-        arch = 'amd64'
-    elif arch in ('aarch64', 'arm64'):
-        arch = 'arm64'
-    elif arch in ('i386', 'i686'):
-        arch = 'x86'
+def _pretty_product_name() -> str:
+    system = platform.system()
+    if system == 'Linux':
+        try:
+            with open('/etc/os-release', 'r', encoding='utf-8') as f:
+                for line in f:
+                    if line.startswith('PRETTY_NAME='):
+                        return line.split('=', 1)[1].strip().strip('"')
+        except Exception:
+            pass
+    elif system == 'Darwin':
+        ver = platform.mac_ver()[0]
+        return f"macOS {ver}" if ver else "macOS"
+    elif system == 'FreeBSD':
+        return _get_freebsd_os_version()
+    return platform.platform()
 
-    try:
-        user = os.getenv('USER') or os.getenv('USERNAME') or 'unknown'
-    except Exception:
-        user = 'unknown'
-    try:
-        hostname = socket.gethostname()
-    except Exception:
-        hostname = 'unknown'
+def get_device_details() -> dict:
+    """{'hwid','os','os_version','model'} — вычисляется один раз (как static в Throne)."""
+    global _DEVICE_DETAILS_CACHE
+    with _DEVICE_DETAILS_LOCK:
+        if _DEVICE_DETAILS_CACHE is not None:
+            return dict(_DEVICE_DETAILS_CACHE)
+        system = platform.system()
+        d = {"hwid": "", "os": "", "os_version": "", "model": ""}
+        try:
+            if system == 'Windows':
+                d["hwid"] = _windows_reg(r"SOFTWARE\Microsoft\Cryptography", "MachineGuid")
+                if not d["hwid"]:
+                    d["hwid"] = f"{socket.gethostname()}-windows"
+                d["os"] = "Windows"
+                try:
+                    v = sys.getwindowsversion()
+                    d["os_version"] = f"{v.major}.{v.minor}.{v.build}"
+                except Exception:
+                    d["os_version"] = platform.version()
+                bios = r"HARDWARE\DESCRIPTION\System\BIOS"
+                wm = _windows_reg(bios, "SystemProductName")
+                wbb = _windows_reg(bios, "BaseBoardProduct")
+                d["model"] = wm if wm == wbb else "/".join(p for p in (wm, wbb) if p)
+                if not d["model"]:
+                    d["model"] = _pretty_product_name()
+            elif system == 'Linux':
+                mid = _read_machine_id_file('/etc/machine-id')
+                if not mid:
+                    mid = _read_machine_id_file('/var/lib/dbus/machine-id')
+                if not mid:
+                    mid = _persisted_device_id()
+                d["hwid"] = mid
+                d["os"] = "Linux"
+                d["os_version"] = platform.release()
+                d["model"] = _pretty_product_name()
+            elif system == 'Darwin':
+                d["hwid"] = _macos_platform_uuid()
+                d["os"] = "macOS"
+                d["os_version"] = platform.mac_ver()[0]
+                d["model"] = _pretty_product_name()
+            else:
+                mid = get_machine_id()
+                if not mid or mid.startswith("fallback_"):
+                    mid = _persisted_device_id()
+                d["hwid"] = mid
+                d["os"] = system.lower()
+                d["os_version"] = platform.release()
+                d["model"] = _pretty_product_name()
+        except Exception:
+            pass
+        _DEVICE_DETAILS_CACHE = d
+        return dict(d)
 
-    machine_id = get_machine_id()
-    components = [machine_id, hostname, os_version, arch, user]
-    combined = '|'.join(components)
-    device_id = hashlib.sha256(combined.encode('utf-8')).hexdigest()
-    final_hash = hashlib.sha256(f"bobcat_hwid_{device_id}".encode('utf-8')).hexdigest()
-    return hash_to_uuid(final_hash)
+def get_hwid() -> str:
+    return resolve_identity()["device"]["hwid"]
 
 def get_hwid_metadata() -> dict:
-    """Возвращает метаданные устройства вместе с HWID."""
-    system = platform.system()
-    try:
-        if system == 'Windows':
-            import winreg
-            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
-            product_name, _ = winreg.QueryValueEx(key, "ProductName")
-            winreg.CloseKey(key)
-            os_version = product_name.strip()
-        elif system == 'Linux':
-            try:
-                with open('/etc/os-release', 'r') as f:
-                    for line in f:
-                        if line.startswith('PRETTY_NAME='):
-                            os_version = line.split('=', 1)[1].strip().strip('"')
-                            break
-                    else:
-                        os_version = platform.platform()
-            except Exception:
-                os_version = platform.platform()
-        elif system == 'FreeBSD':
-            # FreeBSD: отдельная ветка определения версии ОС
-            os_version = _get_freebsd_os_version()
-        else:
-            os_version = platform.platform()
-    except Exception:
-        os_version = platform.platform()
-
-    model = platform.machine()
-    if platform.system() == 'Windows':
-        try:
-            import winreg
-            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
-            model = winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
-            winreg.CloseKey(key)
-        except Exception:
-            model = platform.processor() or model
-    elif platform.system() == 'Linux':
-        try:
-            with open('/proc/cpuinfo', 'r') as f:
-                for line in f:
-                    if line.startswith('model name'):
-                        model = line.split(':', 1)[1].strip()
-                        break
-        except Exception:
-            pass
-    # FreeBSD: модель CPU через sysctl hw.model
-    elif platform.system() == 'FreeBSD':
-        try:
-            r = subprocess.run(['sysctl', '-n', 'hw.model'],
-                               capture_output=True, text=True, timeout=3)
-            if r.returncode == 0 and r.stdout.strip():
-                model = r.stdout.strip()
-        except Exception:
-            pass
+    """Метаданные устройства для заголовков и интерфейса (глобальные переопределения учтены)."""
+    dev = resolve_identity()["device"]
     return {
-        'hwid': get_hwid(),
-        'device_os': system.lower(),
-        'ver_os': os_version,
-        'device_model': model,
+        'hwid': dev["hwid"],
+        'device_os': dev["os"],
+        'ver_os': dev["os_version"],
+        'device_model': dev["model"],
         'arch': platform.machine()
     }
 
@@ -4070,7 +4100,7 @@ def _v2_user_agent() -> str:
             return str(ua)
     except Exception:
         pass
-    return f"BobcatProxy/3.3 ({platform.system()})"
+    return f"Happ/3.13.0 ({platform.system()})"
 
 
 def _v2_fetch_provider(url: str, timeout: int = 30) -> str:
@@ -4187,6 +4217,794 @@ class ClashParserSettingsDialog(QDialog):
 
 
 #==================================================================================================
+# ПОДПИСКИ В СТИЛЕ THRONE (порт GroupUpdater / SubscriptionReconcile / SubscriptionInfoCard)
+#==================================================================================================
+SUB_SETTINGS_FILE = os.path.join(DATA_DIR, "sub_settings.json")
+MAX_SUBSCRIPTION_BYTES = 64 * 1024 * 1024
+MAX_HEADER_VALUE = 1000
+MIN_SUB_INTERVAL_MIN = 30           # Throne: интервал меньше 30 минут не используется
+MAX_SERVER_INTERVAL_H = 24 * 366
+DEFAULT_SUB_SETTINGS = {
+    "send_hwid": True,               # глобально: слать x-hwid и др. (у подписки можно переопределить)
+    "custom_hwid_params": "",        # "hwid=..., os=..., osversion=..., model=..."
+    "auto_update_minutes": 60,       # 0 = автообновление выключено, иначе >= 30
+    "respect_server_interval": True, # учитывать profile-update-interval от сервера
+    "clear_before_update": False,    # Throne sub_clear: удалять старые ключи подписки перед обновлением
+    "verify_tls": True,              # проверять сертификат сервера по пакету Mozilla (certifi)
+}
+
+def load_sub_settings() -> dict:
+    st = dict(DEFAULT_SUB_SETTINGS)
+    raw = load_json_file(SUB_SETTINGS_FILE, {})
+    if isinstance(raw, dict):
+        for k in DEFAULT_SUB_SETTINGS:
+            if k in raw and isinstance(raw[k], type(DEFAULT_SUB_SETTINGS[k])):
+                st[k] = raw[k]
+    return st
+
+def save_sub_settings(settings: dict):
+    save_json_file(SUB_SETTINGS_FILE, {k: settings.get(k, v) for k, v in DEFAULT_SUB_SETTINGS.items()})
+
+# ---------- заголовки идентичности ----------
+def usable_header_value(value) -> bool:
+    return bool(value) and isinstance(value, str) and len(value) < MAX_HEADER_VALUE \
+        and '\n' not in value and '\r' not in value
+
+def apply_custom_hwid_params(device: dict, params: str):
+    """'hwid=..., os=..., osversion=..., model=...' поверх определённых значений."""
+    fields = {"hwid": "hwid", "os": "os", "osversion": "os_version", "model": "model"}
+    for pair in (params or "").split(','):
+        pair = pair.strip()
+        eq = pair.find('=')
+        if eq <= 0:
+            continue
+        key = pair[:eq].strip().lower()
+        value = pair[eq + 1:].strip()
+        if usable_header_value(value) and key in fields:
+            device[fields[key]] = value
+
+def resolve_identity(sub: Optional[dict] = None) -> dict:
+    """Глобальные настройки подписок + переопределения конкретной подписки (ResolveIdentity)."""
+    st = load_sub_settings()
+    ident = {
+        "user_agent": get_current_useragent(),
+        "send_hwid": bool(st["send_hwid"]),
+        "device": get_device_details(),
+        "tls_version": "auto",
+    }
+    apply_custom_hwid_params(ident["device"], st["custom_hwid_params"])
+    if sub:
+        if usable_header_value(sub.get("user_agent")):
+            ident["user_agent"] = sub["user_agent"]
+        if sub.get("tls_version") in ("1.2", "1.3"):
+            ident["tls_version"] = sub["tls_version"]
+        if isinstance(sub.get("send_hwid"), bool):   # None = «по умолчанию»
+            ident["send_hwid"] = sub["send_hwid"]
+        for field, key in (("hwid", "hwid"), ("hwid_os", "os"),
+                           ("hwid_os_version", "os_version"), ("hwid_model", "model")):
+            if usable_header_value(sub.get(field)):
+                ident["device"][key] = sub[field]
+    return ident
+
+def identity_headers(ident: dict) -> dict:
+    headers = {}
+    if not ident.get("send_hwid"):
+        return headers
+    dev = ident["device"]
+    for name, key in (("x-hwid", "hwid"), ("x-device-os", "os"),
+                      ("x-ver-os", "os_version"), ("x-device-model", "model")):
+        if usable_header_value(dev.get(key)):
+            headers[name] = dev[key]
+    return headers
+
+# ---------- SubUserInfo ----------
+def new_sub_info() -> dict:
+    return {"valid": False, "has_quota": False, "upload": 0, "download": 0, "total": 0, "expire": 0,
+            "title": "", "web_url": "", "support_url": "", "announce": "", "server_interval": 0}
+
+def parse_sub_user_info(info: str) -> dict:
+    """Subscription-UserInfo: upload=..; download=..; total=..; expire=.. (ParseSubUserInfo)."""
+    res = new_sub_info()
+    for m in re.finditer(r'\b(upload|download|total|expire)\s*=\s*(\d+)', info or "", re.IGNORECASE):
+        key = m.group(1).lower()
+        value = int(m.group(2))
+        if key in ("upload", "download", "total"):
+            res[key] = value
+            res["has_quota"] = True     # трафик без total — безлимит
+        else:
+            res["expire"] = value // 1000 if value > 1000000000000 else value
+        res["valid"] = True
+    return res
+
+def sub_info_used(si: dict) -> int:
+    return int(si.get("upload", 0)) + int(si.get("download", 0))
+
+def sub_info_percent(si: dict) -> float:
+    total = int(si.get("total", 0))
+    if total <= 0:
+        return 0.0
+    return max(0.0, min(100.0, sub_info_used(si) / total * 100.0))
+
+def sub_info_expired(si: dict) -> bool:
+    exp = int(si.get("expire", 0))
+    return exp > 0 and time.time() > exp
+
+def decode_header_value(raw: str) -> str:
+    """Значение вида 'base64:...' декодируется, остальное — как есть."""
+    s = (raw or "").strip()
+    if s.lower().startswith("base64:"):
+        payload = s[7:].strip()
+        if not payload:
+            return ""
+        padded = payload + '=' * (-len(payload) % 4)
+        for dec in (base64.urlsafe_b64decode, base64.b64decode):
+            try:
+                out = dec(padded)
+                if out:
+                    return out.decode('utf-8', 'replace').strip()
+            except Exception:
+                continue
+        return ""
+    return s
+
+def parse_update_interval(raw: str) -> int:
+    """profile-update-interval в часах; допускаются суффиксы h/d/s. 0 — не задан."""
+    s = (raw or "").strip().replace('"', '').replace("'", "").lower()
+    unit = 3600
+    if s.endswith('h'):
+        s = s[:-1]
+    elif s.endswith('d'):
+        s = s[:-1]
+        unit = 86400
+    elif s.endswith('s'):
+        s = s[:-1]
+        unit = 1
+    try:
+        value = int(s.strip())
+    except ValueError:
+        return 0
+    if value <= 0:
+        return 0
+    hours = min(value, MAX_SERVER_INTERVAL_H * 3600) * unit // 3600
+    return int(max(1, min(hours, MAX_SERVER_INTERVAL_H)))
+
+def _metadata_head(body: bytes) -> str:
+    """Голова тела для скана '#key: value'; если всё тело — один base64-блок, сначала декодируется."""
+    head = body.strip()[:16384]
+    compact = bytes(c for c in head if c not in b" \t\r\n\x0b\x0c")
+    if compact and re.fullmatch(rb'[A-Za-z0-9+/_\-]+={0,2}', compact):
+        compact = compact[:len(compact) & ~3]
+        try:
+            return base64.urlsafe_b64decode(compact).decode('utf-8', 'replace')
+        except Exception:
+            pass
+    return head.decode('utf-8', 'replace')
+
+def collect_sub_info(headers: dict, body: bytes) -> dict:
+    """Метаданные подписки: сначала заголовки ответа, затем недостающее — из '#key: value' в начале тела."""
+    h = headers or {}
+    info = new_sub_info()
+    ui_header = h.get("subscription-userinfo", "")
+    if ui_header:
+        info = parse_sub_user_info(ui_header)
+    user_info_seen = info["valid"]
+
+    interval_header = h.get("profile-update-interval") or h.get("x-profile-update-interval") or ""
+    hours = parse_update_interval(interval_header)
+    if hours > 0:
+        info["server_interval"] = hours
+        info["valid"] = True
+    title = decode_header_value(h.get("profile-title", ""))
+    if title:
+        info["title"] = title
+        info["valid"] = True
+    web = (h.get("profile-web-page-url") or "").strip()
+    if web:
+        info["web_url"] = web
+        info["valid"] = True
+    support = (h.get("support-url") or "").strip()
+    if support:
+        info["support_url"] = support
+        info["valid"] = True
+    announce = decode_header_value(h.get("announce", ""))
+    if announce:
+        info["announce"] = announce
+        info["valid"] = True
+
+    for raw_line in _metadata_head(body).splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not (line.startswith('#') or line.startswith('//')):
+            break
+        comment = line[2:] if line.startswith('//') else line[1:]
+        comment = comment.strip()
+        colon = comment.find(':')
+        if colon < 0:
+            continue
+        key = comment[:colon].strip().lower()
+        val = comment[colon + 1:].strip()
+        if not user_info_seen and key.startswith("subscription-userinfo"):
+            parsed = parse_sub_user_info(val)
+            if parsed["valid"]:
+                for f in ("upload", "download", "total", "expire", "has_quota"):
+                    info[f] = parsed[f]
+                info["valid"] = True
+                user_info_seen = True
+        elif info["server_interval"] == 0 and key.startswith("profile-update-interval"):
+            hrs = parse_update_interval(val)
+            if hrs > 0:
+                info["server_interval"] = hrs
+                info["valid"] = True
+        elif not info["title"] and key.startswith("profile-title"):
+            info["title"] = decode_header_value(val)
+            if info["title"]:
+                info["valid"] = True
+        elif not info["web_url"] and key.startswith("profile-web-page-url"):
+            info["web_url"] = val
+            if val:
+                info["valid"] = True
+        elif not info["support_url"] and key.startswith("support-url"):
+            info["support_url"] = val
+            if val:
+                info["valid"] = True
+        elif not info["announce"] and (key.startswith("announce") or key.startswith("notice")):
+            info["announce"] = decode_header_value(val)
+            if info["announce"]:
+                info["valid"] = True
+    return info
+
+# ---------- загрузка ----------
+class SubFetchError(Exception):
+    pass
+
+def redact_urls(text: str, url: str) -> str:
+    """Тексты ошибок HTTP содержат URL (а с ним — токен подписки): оставляем только хост."""
+    def host_of(u: str) -> str:
+        try:
+            return urllib.parse.urlsplit(u).hostname or "…"
+        except Exception:
+            return "…"
+    out = str(text)
+    if url:
+        out = out.replace(url, host_of(url))
+        try:   # requests пишет «url: /путь?токен» без хоста — путь и query тоже скрываем
+            parts = urllib.parse.urlsplit(url)
+            for secret in (parts.path + ("?" + parts.query if parts.query else ""), parts.path, parts.query):
+                if len(secret) > 1:
+                    out = out.replace(secret, "/…")
+        except Exception:
+            pass
+    return re.sub(r'[A-Za-z][A-Za-z0-9+.\-]*://[^\s"\'<>]+', lambda m: host_of(m.group(0)), out)
+
+def looks_like_web_page(text: str) -> bool:
+    t = (text or "").lstrip()[:64].lower()
+    return t.startswith("<!doctype html") or t.startswith("<html")
+
+def mozilla_ca_bundle() -> str:
+    """Путь к пакету корневых сертификатов Mozilla (certifi); пусто, если certifi не установлен."""
+    try:
+        import certifi
+        return certifi.where()
+    except Exception:
+        return ""
+
+def _tls_context(tls_version: str, verify: Optional[bool] = None):
+    """TLS-контекст подписок. По умолчанию — проверка сертификата и имени хоста по пакету Mozilla;
+    без certifi используется системное хранилище. Версия TLS фиксируется для 1.2/1.3."""
+    if verify is None:
+        verify = bool(load_sub_settings().get("verify_tls", True))
+    if verify:
+        cafile = mozilla_ca_bundle()
+        ctx = ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
+    else:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    try:
+        if tls_version == "1.2":
+            ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+        elif tls_version == "1.3":
+            ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    except Exception:
+        pass
+    return ctx
+
+def fetch_subscription(url: str, ident: dict, use_proxy: bool = False, proxy_running: bool = False,
+                       log: Optional[Callable[[str], None]] = None, name: str = "") -> dict:
+    """Скачивает подписку. Возвращает {'text','body','headers','sub_info'}; при ошибке — SubFetchError
+    (текст без URL). Транспорт: VPN (socks5h) / DoH / напрямую; TLS-версия и User-Agent — из ident."""
+    log = log or (lambda m: None)
+    headers = {'User-Agent': ident["user_agent"]}
+    headers.update(identity_headers(ident))
+    tls = ident.get("tls_version", "auto")
+    label = name or (urllib.parse.urlsplit(url).hostname or "")
+    log(fix_emojis(f">>>>>>>> Запрос подписки: {label}"))
+
+    def read_resp(resp):
+        data = resp.read(MAX_SUBSCRIPTION_BYTES + 1)
+        if len(data) > MAX_SUBSCRIPTION_BYTES:
+            raise SubFetchError("ответ больше 64 МБ")
+        return data, {str(k).lower(): str(v) for k, v in resp.headers.items()}
+
+    def direct_opener():
+        return urllib.request.build_opener(urllib.request.HTTPSHandler(context=_tls_context(tls)))
+
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        if use_proxy and proxy_running:
+            log(fix_emojis("🔌 Обновление через VPN"))
+            handler = urllib.request.ProxyHandler({
+                'http': f'socks5h://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}',
+                'https': f'socks5h://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}'})
+            opener = urllib.request.build_opener(handler, urllib.request.HTTPSHandler(context=_tls_context(tls)))
+            with opener.open(req, timeout=30) as resp:
+                data, hdrs = read_resp(resp)
+        else:
+            if use_proxy and not proxy_running:
+                log(fix_emojis("⚠️ VPN выключен, обновление напрямую"))
+            data = hdrs = None
+            if doh_enabled_for_subscriptions():
+                log(fix_emojis("🌐 Обновление через DoH"))
+                with DoHContext(timeout=load_doh_settings().get("timeout", 10)) as doh_opener:
+                    if doh_opener is not None:
+                        with doh_opener.open(req, timeout=30) as resp:
+                            data, hdrs = read_resp(resp)
+                    else:
+                        log(fix_emojis("⚠️ DoH не активен, прямое соединение"))
+            if data is None:
+                with direct_opener().open(req, timeout=30) as resp:
+                    data, hdrs = read_resp(resp)
+    except SubFetchError:
+        raise
+    except Exception as first_error:
+        try:
+            import requests
+            proxies = {}
+            if use_proxy and proxy_running:
+                proxies = {'http': f'socks5h://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}',
+                           'https': f'socks5h://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}'}
+            verify_arg = (mozilla_ca_bundle() or True) if load_sub_settings().get("verify_tls", True) else False
+            r = requests.get(url, timeout=30, verify=verify_arg, headers=headers, proxies=proxies)
+            r.raise_for_status()
+            data = r.content[:MAX_SUBSCRIPTION_BYTES + 1]
+            if len(data) > MAX_SUBSCRIPTION_BYTES:
+                raise SubFetchError("ответ больше 64 МБ")
+            hdrs = {str(k).lower(): str(v) for k, v in r.headers.items()}
+        except ImportError:
+            reason = redact_urls(f"{first_error}", url)
+            log(fix_emojis(f"<<<<<<<< Ошибка запроса подписки {label}: {reason}"))
+            raise SubFetchError(reason)
+        except SubFetchError:
+            raise
+        except Exception as e:
+            reason = redact_urls(f"{e}", url)
+            log(fix_emojis(f"<<<<<<<< Ошибка запроса подписки {label}: {reason}"))
+            raise SubFetchError(reason)
+
+    info = collect_sub_info(hdrs, data)
+    log(fix_emojis(f"<<<<<<<< Запрос подписки завершён: {label}"))
+    if info["server_interval"] > 0:
+        log(fix_emojis(f"⏱ Интервал обновления от сервера: {info['server_interval']} ч"))
+    return {"text": data.decode('utf-8', 'replace'), "body": data, "headers": hdrs, "sub_info": info}
+
+# ---------- интервал автообновления ----------
+def resolve_auto_update(sub: dict) -> Tuple[int, str]:
+    """(секунды, источник): server / group / global / off. Сервер (если учитывается) > подписка > глобально."""
+    if not sub.get("url") or not sub.get("enabled", True):
+        return 0, "off"
+    st = load_sub_settings()
+    global_on = st["auto_update_minutes"] >= MIN_SUB_INTERVAL_MIN
+    respect = sub.get("respect_server_interval")
+    if respect is None:
+        respect = global_on and st["respect_server_interval"]
+    server_h = int((sub.get("sub_info") or {}).get("server_interval", 0) or 0)
+    if respect and server_h > 0:
+        return server_h * 3600, "server"
+    own = int(sub.get("update_interval") or 0)
+    if own > 0:
+        return max(own // 60, MIN_SUB_INTERVAL_MIN) * 60, "group"
+    if not global_on:
+        return 0, "off"
+    return st["auto_update_minutes"] * 60, "global"
+
+def sub_last_update_epoch(sub: dict) -> float:
+    last = sub.get("last_update")
+    if not last:
+        return 0.0
+    try:
+        return datetime.fromisoformat(last).timestamp()
+    except Exception:
+        return 0.0
+
+# ---------- сверка старых и новых ключей (SubscriptionReconcile) ----------
+def sub_key_parts(key_str: str) -> Tuple[str, str, str]:
+    """(identity, name, display). identity — «тот же сервер/учётка», без имени и параметров."""
+    s = key_str.strip()
+    scheme = s.split("://", 1)[0].lower() if "://" in s else ""
+    try:
+        if scheme in ("vless", "trojan", "hysteria", "hysteria2"):
+            u = urllib.parse.urlsplit(s)
+            try:
+                port = u.port or ""
+            except ValueError:
+                port = u.netloc.rsplit(":", 1)[-1]
+            ident = f"{scheme}|{u.username or ''}|{(u.hostname or '').lower()}|{port}"
+            name = urllib.parse.unquote(u.fragment)
+            return ident, name, f"{scheme} {name or u.hostname or ''}".strip()
+        if scheme == "vmess":
+            payload = s[8:].split('#')[0]
+            cfg = json.loads(base64.b64decode(payload + '=' * (-len(payload) % 4)).decode('utf-8'))
+            name = str(cfg.get("ps", ""))
+            ident = f"vmess|{cfg.get('id', '')}|{str(cfg.get('add', '')).lower()}|{cfg.get('port', '')}"
+            return ident, name, f"vmess {name or cfg.get('add', '')}".strip()
+    except Exception:
+        pass
+    return "raw|" + hashlib.sha256(s.encode('utf-8')).hexdigest(), "", (scheme or "json")
+
+def reconcile_subscription(old: list, incoming: list, claimed: set, arrived: set) -> dict:
+    """Три прохода: содержимое (уже учтено claim) -> identity -> имя. old/incoming — списки dict
+    (id, content, identity, name, display; incoming: reused, content_known)."""
+    plan = {"updates": [], "stale": [], "order": [], "added": [], "updated": [], "deleted": []}
+
+    left_by_identity: Dict[str, list] = {}
+    for e in old:
+        if e["id"] in claimed or e["content"] in arrived:
+            continue
+        left_by_identity.setdefault(e["identity"], []).append(e["id"])
+
+    superseded: Dict[str, tuple] = {}
+    matched_old = set()
+    for e in incoming:
+        if e["reused"] or e["content_known"]:
+            continue
+        lst = left_by_identity.get(e["identity"])
+        if not lst:
+            continue
+        old_id = lst.pop(0)
+        superseded[e["id"]] = (old_id, e["id"], False)
+        matched_old.add(old_id)
+
+    left_by_name: Dict[str, list] = {}
+    for e in old:
+        if not e["name"] or e["id"] in claimed or e["id"] in matched_old:
+            continue
+        left_by_name.setdefault(e["name"], []).append(e["id"])
+    for e in incoming:
+        if e["reused"] or not e["name"] or e["id"] in superseded:
+            continue
+        lst = left_by_name.get(e["name"])
+        if not lst:
+            continue
+        old_id = lst.pop(0)
+        superseded[e["id"]] = (old_id, e["id"], True)
+        matched_old.add(old_id)
+
+    for e in old:
+        if e["id"] in claimed or e["id"] in matched_old:
+            continue
+        plan["stale"].append(e["id"])
+        plan["deleted"].append(e["display"])
+
+    for e in incoming:
+        if e["reused"]:
+            plan["order"].append(e["id"])
+            continue
+        if e["id"] in superseded:
+            old_id, new_id, by_name = superseded[e["id"]]
+            plan["updates"].append((old_id, new_id, by_name))
+            plan["updated"].append(e["display"])
+            plan["order"].append(old_id)
+            continue
+        plan["order"].append(e["id"])
+        plan["added"].append(e["display"])
+    return plan
+
+# ---------- форматирование ----------
+def quota_size(n: int) -> str:
+    n = float(n)
+    for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
+        if n < 1024 or unit == "ТБ":
+            return f"{int(n)} {unit}" if unit == "Б" else f"{n:.2f} {unit}"
+        n /= 1024
+    return f"{n:.2f} ТБ"
+
+def humanize_duration(seconds: int) -> str:
+    seconds = int(seconds)
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    parts = []
+    if d:
+        parts.append(f"{d}д")
+    if h:
+        parts.append(f"{h}ч")
+    if m and not d:
+        parts.append(f"{m}м")
+    return " ".join(parts) or f"{seconds}с"
+
+def expiry_text(expire: int) -> str:
+    if expire <= 0:
+        return ""
+    left = int(expire - time.time())
+    if left < 0:
+        return "Истекла"
+    if left >= 86400:
+        return f"{left // 86400}д {left % 86400 // 3600}ч осталось"
+    if left >= 3600:
+        return f"{left // 3600}ч {left % 3600 // 60}м осталось"
+    return f"{max(1, left // 60)}м осталось"
+
+def expiry_urgent(expire: int) -> bool:
+    return (expire - time.time()) / 86400 <= 3
+
+def announcement_text(si: dict) -> str:
+    text = (si.get("announce") or "").strip()
+    return "" if text.lower() == "base64:" else text
+
+def announcement_hash(text: str) -> str:
+    return hashlib.md5(text.encode('utf-8')).hexdigest() if text else ""
+
+def safe_link_url(raw: str, allow_tg: bool = False) -> str:
+    raw = (raw or "").strip()
+    scheme = urllib.parse.urlsplit(raw).scheme.lower()
+    return raw if scheme in ("http", "https") or (allow_tg and scheme == "tg") else ""
+
+def auto_update_source_lines(interval: int, source: str, si: dict) -> List[str]:
+    lines = [{"server": "Интервал задан сервером",
+              "group": "Интервал задан для этой подписки"}.get(source, "Глобальный интервал из настроек")]
+    if source != "server" and int(si.get("server_interval", 0) or 0) > 0:
+        lines.append(f"Сервер предлагает обновлять раз в {si['server_interval']} ч")
+    return lines
+
+def open_external_url(url: str):
+    from PyQt6.QtGui import QDesktopServices
+    from PyQt6.QtCore import QUrl
+    if url:
+        QDesktopServices.openUrl(QUrl(url))
+
+def show_subscription_details(parent, sub_manager, sub: dict):
+    """Диалог «Подробности подписки» (showDetails из SubscriptionInfoCard)."""
+    si = sub.get("sub_info") or {}
+    announce = announcement_text(si)
+    if announce:   # объявление считается прочитанным
+        sub_manager.update_subscription(sub["id"], announce_seen=announcement_hash(announce))
+    dlg = QDialog(parent)
+    dlg.setWindowTitle(sub.get("name", "Подписка"))
+    dlg.setMinimumWidth(480)
+    lay = QVBoxLayout(dlg)
+    form = QFormLayout()
+
+    def add_row(label, text, danger=False):
+        v = QLabel(text)
+        v.setTextFormat(Qt.TextFormat.PlainText)
+        v.setWordWrap(True)
+        v.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        if danger:
+            v.setStyleSheet("color: #d32f2f;")
+        form.addRow(label, v)
+
+    if si.get("title") and si["title"] != sub.get("name"):
+        add_row("Провайдер:", si["title"])
+    if si.get("has_quota"):
+        used = quota_size(sub_info_used(si))
+        if si.get("total", 0) > 0:
+            add_row("Трафик:", f"{used} из {quota_size(si['total'])} ({int(sub_info_percent(si))}%)")
+        else:
+            add_row("Трафик:", f"{used} использовано, без лимита")
+    if si.get("expire", 0) > 0:
+        when = datetime.fromtimestamp(si["expire"]).strftime("%d.%m.%Y %H:%M")
+        if sub_info_expired(si):
+            add_row("Истекла:", when, True)
+        else:
+            add_row("Истекает:", f"{when} ({expiry_text(si['expire'])})", expiry_urgent(si["expire"]))
+    last = sub_last_update_epoch(sub)
+    if last > 0:
+        add_row("Обновлено:", datetime.fromtimestamp(last).strftime("%d.%m.%Y %H:%M"))
+    interval, source = resolve_auto_update(sub)
+    if interval > 0:
+        lines = [f"Раз в {humanize_duration(interval)}"] + auto_update_source_lines(interval, source, si)
+        add_row("Автообновление:", "\n".join(lines))
+    lay.addLayout(form)
+    if announce:
+        lay.addWidget(QLabel("Объявление"))
+        view = QTextEdit()
+        view.setReadOnly(True)
+        view.setPlainText(announce)
+        view.setMinimumHeight(90)
+        lay.addWidget(view, 1)
+    btns = QHBoxLayout()
+    for text, raw, tg in (("Сайт", si.get("web_url"), False), ("Поддержка", si.get("support_url"), True)):
+        link = safe_link_url(raw, tg)
+        if link:
+            b = QPushButton(text)
+            b.setToolTip(link)
+            b.clicked.connect(lambda _=False, u=link: open_external_url(u))
+            btns.addWidget(b)
+    btns.addStretch(1)
+    close = QPushButton("Закрыть")
+    close.clicked.connect(dlg.accept)
+    btns.addWidget(close)
+    lay.addLayout(btns)
+    dlg.exec()
+
+class SubscriptionInfoCard(QWidget):
+    """Карточка подписки над списком ключей: название, трафик, срок, интервал, ссылки (порт SubscriptionInfoCard)."""
+    def __init__(self, sub_manager, parent=None):
+        super().__init__(parent)
+        self.sub_manager = sub_manager
+        self.sub_id = None
+        row = QHBoxLayout(self)
+        row.setContentsMargins(6, 2, 6, 2)
+        self.title = QLabel()
+        self.title.setStyleSheet("font-weight: bold;")
+        self.title.setMaximumWidth(220)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(10)
+        self.bar.setFixedWidth(140)
+        self.quota = QLabel()
+        self.expiry = QLabel()
+        self.interval = QLabel()
+        self.btn_info = QPushButton(fix_emojis("ℹ️"))
+        self.btn_portal = QPushButton(fix_emojis("🌐"))
+        self.btn_support = QPushButton(fix_emojis("💬"))
+        self.btn_close = QPushButton("✕")
+        for b, tip in ((self.btn_info, "Подробности подписки"), (self.btn_portal, "Сайт / личный кабинет"),
+                       (self.btn_support, "Техподдержка"), (self.btn_close, "Скрыть карточку (вернуть можно в настройках подписки)")):
+            b.setFlat(True)
+            b.setFixedWidth(30)
+            b.setToolTip(tip)
+        self.btn_info.clicked.connect(self._details)
+        self.btn_portal.clicked.connect(lambda: open_external_url(safe_link_url(self._si().get("web_url"))))
+        self.btn_support.clicked.connect(lambda: open_external_url(safe_link_url(self._si().get("support_url"), True)))
+        self.btn_close.clicked.connect(self._hide_card)
+        for w in (self.title, self.bar, self.quota, self.expiry, self.interval):
+            row.addWidget(w)
+        row.addStretch(1)
+        for w in (self.btn_info, self.btn_portal, self.btn_support, self.btn_close):
+            row.addWidget(w)
+        self.hide()
+        self.timer = QTimer(self)
+        self.timer.setInterval(60000)
+        self.timer.timeout.connect(lambda: self.isVisible() and self.update_data())
+        self.timer.start()
+
+    def _sub(self):
+        return self.sub_manager.get_subscription(self.sub_id) if self.sub_id else None
+
+    def _si(self) -> dict:
+        s = self._sub()
+        return (s or {}).get("sub_info") or {}
+
+    def set_subscription(self, sub_id):
+        self.sub_id = sub_id
+        self.update_data()
+
+    def _details(self):
+        s = self._sub()
+        if s:
+            show_subscription_details(self.window(), self.sub_manager, s)
+            self.update_data()
+
+    def _hide_card(self):
+        if self._sub():
+            self.sub_manager.update_subscription(self.sub_id, hide_card=True)
+        self.update_data()
+
+    def update_data(self):
+        s = self._sub()
+        si = (s or {}).get("sub_info") or {}
+        if not s or not si.get("valid") or s.get("hide_card"):
+            self.hide()
+            return
+        self.title.setText(s.get("name", ""))
+        self.title.setToolTip(s.get("name", ""))
+        has_quota = bool(si.get("has_quota"))
+        for w in (self.bar, self.quota):
+            w.setVisible(has_quota)
+        if has_quota:
+            pct = int(sub_info_percent(si))
+            self.bar.setValue(pct if si.get("total", 0) > 0 else 100)
+            danger = sub_info_expired(si) or (si.get("total", 0) > 0 and pct >= 90)
+            self.bar.setStyleSheet("QProgressBar::chunk { background-color: %s; }" % ("#d32f2f" if danger else "#2e7d32"))
+            usage = f"{quota_size(sub_info_used(si))} / {quota_size(si['total'])}" if si.get("total", 0) > 0 \
+                else quota_size(sub_info_used(si))
+            self.quota.setText(f"{usage} · {pct}%" if si.get("total", 0) > 0 else usage)
+        exp = int(si.get("expire", 0))
+        self.expiry.setVisible(exp > 0)
+        if exp > 0:
+            self.expiry.setText(fix_emojis(("⚠️ " if expiry_urgent(exp) else "⏳ ") + expiry_text(exp)))
+            self.expiry.setStyleSheet("font-weight: bold; color: %s;" % ("#d32f2f" if expiry_urgent(exp) else "palette(mid)"))
+            self.expiry.setToolTip("Истекает: " + datetime.fromtimestamp(exp).strftime("%d.%m.%Y %H:%M"))
+        interval, source = resolve_auto_update(s)
+        self.interval.setVisible(interval > 0)
+        if interval > 0:
+            self.interval.setText(fix_emojis(f"🔄 Раз в {humanize_duration(interval)}"))
+            self.interval.setToolTip("\n".join(auto_update_source_lines(interval, source, si)))
+        self.btn_portal.setVisible(bool(safe_link_url(si.get("web_url"))))
+        self.btn_support.setVisible(bool(safe_link_url(si.get("support_url"), True)))
+        announce = announcement_text(si)
+        unseen = bool(announce) and announcement_hash(announce) != s.get("announce_seen", "")
+        self.btn_info.setText(fix_emojis("🔔" if unseen else "ℹ️"))
+        self.btn_info.setToolTip("Подробности подписки (новое объявление)" if unseen else "Подробности подписки")
+        self.show()
+
+class SubscriptionSettingsDialog(QDialog):
+    """Глобальные настройки подписок (sub_send_hwid, sub_custom_hwid_params, sub_auto_update, ...)."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(fix_emojis("📡 Настройки подписок"))
+        self.setMinimumWidth(520)
+        st = load_sub_settings()
+        lay = QFormLayout(self)
+        self.send_hwid = QCheckBox(fix_emojis("🔑 Передавать HWID и данные устройства"))
+        self.send_hwid.setChecked(st["send_hwid"])
+        self.send_hwid.setToolTip("Заголовки x-hwid, x-device-os, x-ver-os, x-device-model. У каждой подписки можно переопределить.")
+        self.params = QLineEdit(st["custom_hwid_params"])
+        self.params.setPlaceholderText("hwid=..., os=..., osversion=..., model=...")
+        self.params.setToolTip("Свои значения вместо определённых автоматически. Ключи: hwid, os, osversion, model.")
+        self.auto_min = QSpinBox()
+        self.auto_min.setRange(0, 10080)
+        self.auto_min.setSpecialValueText("Выключено")
+        self.auto_min.setSuffix(" мин")
+        self.auto_min.setValue(st["auto_update_minutes"])
+        self.respect = QCheckBox("Учитывать интервал обновления от сервера (profile-update-interval)")
+        self.respect.setChecked(st["respect_server_interval"])
+        self.verify = QCheckBox("Проверять сертификат сервера (пакет Mozilla)")
+        self.verify.setToolTip("Подписки загружаются с проверкой TLS-сертификата по пакету корневых сертификатов Mozilla (certifi).\n"
+                               "Отключайте только для серверов с самоподписанным сертификатом.")
+        self.verify.setChecked(st["verify_tls"])
+        self.clear = QCheckBox("Удалять старые ключи подписки перед обновлением")
+        self.clear.setToolTip("Как «sub_clear» в Throne: вместо сверки старых и новых ключей список подписки собирается заново.\n"
+                              "Выбранные и работающие (если включено «оставлять рабочие») ключи сохраняются.")
+        self.clear.setChecked(st["clear_before_update"])
+        lay.addRow(self.send_hwid)
+        lay.addRow("Свои HWID-параметры:", self.params)
+        lay.addRow("Автообновление:", self.auto_min)
+        lay.addRow(self.respect)
+        lay.addRow(self.verify)
+        lay.addRow(self.clear)
+        hint = QLabel("Минимальный интервал — 30 минут. Для отдельной подписки значения можно изменить в её настройках.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray;")
+        lay.addRow(hint)
+        row = QHBoxLayout()
+        ok = QPushButton("Сохранить")
+        ok.clicked.connect(self._save)
+        cancel = QPushButton("Отмена")
+        cancel.clicked.connect(self.reject)
+        row.addWidget(ok)
+        row.addWidget(cancel)
+        lay.addRow(row)
+
+    def _save(self):
+        bad = []
+        for pair in self.params.text().split(','):
+            pair = pair.strip()
+            if not pair:
+                continue
+            key = pair.split('=', 1)[0].strip().lower()
+            if '=' not in pair or key not in ("hwid", "os", "osversion", "model"):
+                bad.append(pair)
+        if bad:
+            QMessageBox.warning(self, fix_emojis("Ошибка"),
+                                fix_emojis("Неверные параметры: " + ", ".join(bad) +
+                                           "\nФормат: ключ=значение; ключи: hwid, os, osversion, model"))
+            return
+        minutes = self.auto_min.value()
+        if 0 < minutes < MIN_SUB_INTERVAL_MIN:
+            minutes = MIN_SUB_INTERVAL_MIN
+        save_sub_settings({"send_hwid": self.send_hwid.isChecked(),
+                           "custom_hwid_params": self.params.text().strip(),
+                           "auto_update_minutes": minutes,
+                           "respect_server_interval": self.respect.isChecked(),
+                           "clear_before_update": self.clear.isChecked(),
+                           "verify_tls": self.verify.isChecked()})
+        self.accept()
+
+#==================================================================================================
 # МЕНЕДЖЕР ПОДПИСОК
 #==================================================================================================
 class SubscriptionManager:
@@ -4230,7 +5048,7 @@ class SubscriptionManager:
             self.subscriptions = subs
         save_json_file(self.subs_path, {"subscriptions": self.subscriptions})
 
-    def add_subscription(self, url: str, interval: int = DEFAULT_UPDATE_INTERVAL, send_hwid: bool = True) -> dict:
+    def add_subscription(self, url: str, interval: int = DEFAULT_UPDATE_INTERVAL, send_hwid: Optional[bool] = None) -> dict:
         for sub in self.subscriptions:
             if sub["url"] == url:
                 return sub
@@ -4242,7 +5060,8 @@ class SubscriptionManager:
             "last_update": None,
             "enabled": True,
             "key_count": 0,
-            "send_hwid": send_hwid
+            "send_hwid": send_hwid,        # None = «по умолчанию» (глобальная настройка)
+            "sub_info": new_sub_info(),
         }
         self.subscriptions.append(new_sub)
         self._save_subscriptions()
@@ -4317,64 +5136,156 @@ class SubscriptionManager:
         self.protected_ids = frozenset(i for i in ids if i)
 
     def add_keys_from_subscription(self, sub_url: str, key_strings: list) -> int:
-        count = 0
-        existing_keys = {normalize_key(k["key"]): k for k in self.keys
-                         if k.get("sub_url") == sub_url}
-        for key_str in key_strings:
-            normalized = normalize_key(key_str)
-            if normalized in existing_keys:
-                k = existing_keys[normalized]
-                k["key"] = key_str
-                k["updated"] = datetime.now().isoformat()
-                # ключ снова есть в подписке — снимаем пометку
-                k.pop("removed_from_sub", None)
-            else:
-                if any(normalize_key(k["key"]) == normalized for k in self.keys):
-                    continue
-                self.keys.append({
-                    "key": key_str,
-                    "source": "subscription",
-                    "sub_url": sub_url,
-                    "added": datetime.now().isoformat(),
-                    "id": str(uuid.uuid4())[:8]
-                })
-                count += 1
-        # Ключи, пропавшие из подписки:
-        #   был запущен ИЛИ выбран пользователем -> остаётся с пометкой removed_from_sub
-        #   иначе -> удаляется автоматически
-        normalized_new_keys = {normalize_key(ks) for ks in key_strings}
+        sub = next((x for x in self.subscriptions if x["url"] == sub_url), None)
+        return self._reconcile_keys(sub_url, key_strings, sub or {})["added"]
+
+    def apply_subscription_update(self, sub_id: str, sub_url: str, key_strings: list,
+                                  info: Optional[dict] = None) -> dict:
+        """Применяет результат загрузки (порт applyRefresh): отбрасывает результат, если подписку
+        изменили/удалили во время загрузки; пустой результат ничего не стирает; sub_info заменяется целиком."""
+        sub = self.get_subscription(sub_id)
+        if not sub or sub.get("url") != sub_url:
+            return {"ok": False, "reason": "Подписка изменена или удалена во время обновления, результат отброшен",
+                    "log": []}
+        info = info or new_sub_info()
+        if not key_strings:
+            if info.get("valid"):
+                sub["sub_info"] = info
+                self._save_subscriptions()
+            return {"ok": False, "empty": True, "info_saved": bool(info.get("valid")),
+                    "reason": "В подписке не найдено ключей, список оставлен без изменений", "log": []}
+        sub["sub_info"] = info
+        res = self._reconcile_keys(sub_url, key_strings, sub)
+        self._save_subscriptions()
+        res["ok"] = True
+        return res
+
+    def _reconcile_keys(self, sub_url: str, key_strings: list, sub: dict) -> dict:
+        """Сверка ключей подписки: содержимое -> identity (тот же сервер) -> имя. Совпавшие обновляются
+        на месте (id и выбор сохраняются), новые добавляются, пропавшие удаляются либо — если ключ
+        запускали/выбрали (или «оставлять рабочие») — остаются с пометкой removed_from_sub."""
+        st = load_sub_settings()
+        keep_working = bool(sub.get("keep_working"))
         protected = self.protected_ids
-        removed = 0
-        kept = []
-        deleted = 0
-        for k in self.keys:
-            gone = (k.get("sub_url") == sub_url
-                    and normalize_key(k["key"]) not in normalized_new_keys)
-            if not gone:
-                kept.append(k)
+        now = datetime.now().isoformat()
+
+        foreign = {normalize_key(k["key"]) for k in self.keys if k.get("sub_url") != sub_url}
+        seen, incoming_strs = set(), []
+        for ks in key_strings:
+            nk = normalize_key(ks)
+            if nk in seen or nk in foreign:
                 continue
-            if k.get("was_started") or k.get("id") in protected:
+            seen.add(nk)
+            incoming_strs.append(ks)
+
+        orig_members = [k for k in self.keys if k.get("sub_url") == sub_url]
+        orig_ids = {k["id"] for k in orig_members}
+        deleted_lines, doomed = [], set()
+        members = orig_members
+        if st["clear_before_update"]:
+            members = []
+            for k in orig_members:
+                if k["id"] in protected or (keep_working and k.get("is_working") is True):
+                    members.append(k)
+                else:
+                    doomed.add(k["id"])
+                    deleted_lines.append(sub_key_parts(k["key"])[2])
+
+        old, unclaimed, known = [], {}, set()
+        for k in members:
+            ident, name, disp = sub_key_parts(k["key"])
+            content = k["key"].strip()
+            old.append({"id": k["id"], "content": content, "identity": ident, "name": name, "display": disp})
+            unclaimed.setdefault(content, []).append(k["id"])
+            known.add(content)
+        incoming, claimed, arrived, raw_by_new = [], set(), set(), {}
+        for i, ks in enumerate(incoming_strs):
+            content = ks.strip()
+            arrived.add(content)
+            ident, name, disp = sub_key_parts(ks)
+            lst = unclaimed.get(content)
+            if lst:
+                oid = lst.pop(0)
+                claimed.add(oid)
+                incoming.append({"id": oid, "content": content, "identity": ident, "name": name,
+                                 "display": disp, "reused": True, "content_known": True})
+            else:
+                nid = f"new:{i}"
+                raw_by_new[nid] = ks
+                incoming.append({"id": nid, "content": content, "identity": ident, "name": name,
+                                 "display": disp, "reused": False, "content_known": content in known})
+
+        plan = reconcile_subscription(old, incoming, claimed, arrived)
+        by_id = {k["id"]: k for k in members}
+        old_display = {e["id"]: e["display"] for e in old}
+
+        for e in incoming:
+            if e["reused"]:
+                by_id[e["id"]].pop("removed_from_sub", None)
+        for old_id, new_id, by_name in plan["updates"]:
+            k = by_id[old_id]
+            k["key"] = raw_by_new[new_id]
+            k["updated"] = now
+            k.pop("removed_from_sub", None)
+            if by_name:   # то же имя, другой сервер: результаты проверок устарели
+                k.pop("is_working", None)
+                k.pop("last_checked", None)
+
+        flagged = 0
+        kept_stale = []
+        for sid in plan["stale"]:
+            k = by_id[sid]
+            if k.get("was_started") or sid in protected or (keep_working and k.get("is_working") is True):
                 if not k.get("removed_from_sub"):
                     k["removed_from_sub"] = True
-                    removed += 1
-                kept.append(k)
+                    flagged += 1
+                kept_stale.append(k)
             else:
-                deleted += 1
-        if deleted:
-            self.keys = kept   # новый список целиком: GUI-поток не увидит полусобранное состояние
-        self.last_removed_count = removed
-        self.last_deleted_count = deleted
-        for sub in self.subscriptions:
-            if sub["url"] == sub_url:
-                # считаем только актуальные ключи
-                sub["key_count"] = len([k for k in self.keys
-                                        if k.get("sub_url") == sub_url
-                                        and not k.get("removed_from_sub")])
-                sub["last_update"] = datetime.now().isoformat()
+                doomed.add(sid)
+                deleted_lines.append(old_display.get(sid, ""))
+
+        new_keys = {}
+        for nid, raw in raw_by_new.items():
+            new_keys[nid] = {"key": raw, "source": "subscription", "sub_url": sub_url,
+                             "added": now, "id": str(uuid.uuid4())[:8]}
+        ordered = [by_id[x] if x in by_id else new_keys[x] for x in plan["order"]] + kept_stale
+        result, placed = [], False
+        for k in self.keys:
+            if k["id"] in orig_ids:
+                if not placed:
+                    result.extend(ordered)
+                    placed = True
+                continue
+            result.append(k)
+        if not placed:
+            result.extend(ordered)
+        self.keys = result   # новый список целиком: GUI-поток не увидит полусобранное состояние
+
+        self.last_removed_count = flagged
+        self.last_deleted_count = len(doomed)
+        for x in self.subscriptions:
+            if x["url"] == sub_url:
+                x["key_count"] = len([k for k in self.keys if k.get("sub_url") == sub_url
+                                      and not k.get("removed_from_sub")])
+                x["last_update"] = now
                 break
         self._save_keys()
-        self._save_subscriptions()
-        return count
+
+        def lines(sign, title, names):
+            if not names:
+                return []
+            out = [f"{sign} {title}: {len(names)}"]
+            if len(names) < 1000:
+                out += [f"    {n}" for n in names[:20]]
+                if len(names) > 20:
+                    out.append(f"    … и ещё {len(names) - 20}")
+            return out
+        log = (lines("➕", "добавлено", plan["added"]) + lines("🔄", "обновлено", plan["updated"])
+               + lines("🧹", "удалено", deleted_lines))
+        if flagged:
+            log.append(f"⚠️ Помечено «нет в подписке» (оставлены): {flagged}")
+        return {"added": len(plan["added"]), "updated": len(plan["updated"]),
+                "deleted": len(doomed), "flagged": flagged, "log": log}
 
     def get_keys_by_source(self, source: str = None, sub_id: str = None) -> list:
         result = self.keys
@@ -4389,22 +5300,24 @@ class SubscriptionManager:
         return result
 
     def get_subscriptions_due_update(self) -> list:
+        """Подписки к автообновлению: интервал — сервер / подписка / глобально (resolve_auto_update).
+        Неудачная попытка тоже откладывает следующую на целый интервал (_auto_attempts)."""
+        attempts = getattr(self, "_auto_attempts", None)
+        if attempts is None:
+            attempts = self._auto_attempts = {}
+        now = time.time()
         due = []
-        now = datetime.now()
         for sub in self.subscriptions:
-            if not sub.get("enabled", True):
+            interval, _src = resolve_auto_update(sub)
+            if interval <= 0:
                 continue
-            last = sub.get("last_update")
-            interval = sub.get("update_interval", DEFAULT_UPDATE_INTERVAL)
-            if not last:
-                due.append(sub)
-            else:
-                last_dt = datetime.fromisoformat(last)
-                if now - last_dt >= timedelta(seconds=interval):
-                    due.append(sub)
+            last = max(sub_last_update_epoch(sub), attempts.get(sub["id"], 0.0))
+            if last > 0 and last + interval > now:
+                continue
+            attempts[sub["id"]] = now
+            due.append(sub)
         return due
 
-    # НОВОЕ: Обновление статусов ключей после проверки
     def update_keys_check_status(self, working_keys: list, checked_keys: list):
         """Обновляет статусы ключей после проверки серверов."""
         working_ids = {k.get('id') for k in working_keys if 'id' in k}
@@ -4576,76 +5489,12 @@ class SubscriptionUpdateWorker(QThread):
         self.daemon = True
 
     def _fetch_url_with_ssl_fix(self, url: str, send_hwid: bool = True) -> str:
-        try:
-            headers = {
-                'User-Agent': get_current_useragent()
-            }
-            if send_hwid:
-                metadata = get_hwid_metadata()
-                headers['x-hwid'] = metadata['hwid']
-                headers['x-device-os'] = metadata['device_os']
-                headers['x-ver-os'] = metadata['ver_os']
-                headers['x-device-model'] = metadata['device_model']
-
-            use_proxy = load_update_via_proxy_settings()
-            proxy_running = is_proxy_running(self.parent_window)
-
-            if use_proxy and proxy_running:
-                proxy_handler = urllib.request.ProxyHandler({
-                    'http': f'socks5h://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}',
-                    'https': f'socks5h://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}'
-                })
-                opener = urllib.request.build_opener(proxy_handler)
-                self.log_signal.emit(fix_emojis(f"🔌 Обновление через VPN: {url[:50]}..."))
-                req = urllib.request.Request(url, headers=headers)
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-                with opener.open(req, timeout=30, context=ctx) as response:
-                    return response.read().decode('utf-8')
-
-            if use_proxy and not proxy_running:
-                self.log_signal.emit(fix_emojis("⚠️ VPN выключен, обновление напрямую"))
-
-            if doh_enabled_for_subscriptions():
-                settings = load_doh_settings()
-                self.log_signal.emit(fix_emojis(f"🌐 DoH: {url[:50]}..."))
-                req = urllib.request.Request(url, headers=headers)
-                with DoHContext(timeout=settings.get("timeout", 10)) as doh_opener:
-                    if doh_opener is not None:
-                        with doh_opener.open(req, timeout=30) as response:
-                            return response.read().decode('utf-8')
-                    self.log_signal.emit(fix_emojis("⚠️ DoH не активен, прямое соединение"))
-
-            req = urllib.request.Request(url, headers=headers)
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            with URL_OPENER.open(req, timeout=30) as response:
-                return response.read().decode('utf-8')
-        except Exception as e:
-            try:
-                import requests
-                headers = {'User-Agent': get_current_useragent()}
-                if send_hwid:
-                    metadata = get_hwid_metadata()
-                    headers['x-hwid'] = metadata['hwid']
-                    headers['x-device-os'] = metadata['device_os']
-                    headers['x-ver-os'] = metadata['ver_os']
-                    headers['x-device-model'] = metadata['device_model']
-                use_proxy = load_update_via_proxy_settings()
-                proxy_running = is_proxy_running(self.parent_window)
-                proxies = {}
-                if use_proxy and proxy_running:
-                    proxies = {
-                        'http': f'socks5h://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}',
-                        'https': f'socks5h://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}'
-                    }
-                response = requests.get(url, timeout=30, verify=False, headers=headers, proxies=proxies)
-                response.raise_for_status()
-                return response.text
-            except ImportError:
-                raise e
+        """Загрузчик для вложенных провайдеров Clash (без метаданных подписки)."""
+        ident = resolve_identity()
+        ident["send_hwid"] = bool(send_hwid) and ident["send_hwid"]
+        return fetch_subscription(url, ident, load_update_via_proxy_settings(),
+                                  is_proxy_running(self.parent_window),
+                                  lambda m: self.log_signal.emit(m))["text"]
 
     def _parse_clash(self, data: str, depth: int = 0) -> List[str]:
         return parse_clash_subscription(
@@ -4720,36 +5569,34 @@ class SubscriptionUpdateWorker(QThread):
 
     def _update_single_subscription(self, sub: dict) -> Tuple[bool, str]:
         url = sub["url"]
-        send_hwid = sub.get("send_hwid", True)
+        name = sub.get("name", "")
         try:
-            data = self._fetch_url_with_ssl_fix(url, send_hwid)
-            if send_hwid:
-                hwid = get_hwid()[:8]
-                self.log_signal.emit(fix_emojis(f"🔑 Подписка '{sub.get('name', '')}': HWID отправлен ({hwid}...)"))
+            ident = resolve_identity(sub)
+            res = fetch_subscription(url, ident, load_update_via_proxy_settings(),
+                                     is_proxy_running(self.parent_window),
+                                     lambda m: self.log_signal.emit(m), name)
+            data = res["text"]
+            if ident["send_hwid"] and ident["device"].get("hwid"):
+                self.log_signal.emit(fix_emojis(
+                    f"🔑 Подписка '{name}': HWID отправлен ({ident['device']['hwid'][:8]}...)"))
             valid_keys, recognized = self._parse_subscription_data(data)
-            if valid_keys:
-                count = self.sub_manager.add_keys_from_subscription(url, valid_keys)
-                gone = self.sub_manager.last_removed_count
-                deleted = self.sub_manager.last_deleted_count
-                if gone or deleted:
-                    self.log_signal.emit(fix_emojis(
-                        f"🧹 '{sub.get('name', '')}': помечено «нет в подписке»: {gone}, удалено: {deleted}"))
-                self.keys_changed.emit()   # поток -> GUI (queued connection)
-                return True, f"Обновлено: {count} новых ключей, всего: {sub.get('key_count', len(valid_keys))}"
-            else:
-                if recognized:
-                    return False, "Не найдено валидных ключей в подписке (формат распознан, но ключи отсутствуют)"
-                else:
-                    error_msg = (
-                        f"❌ Невозможно распознать ключи из ответа сервера.\n"
-                        f"Сырой ответ сервера:\n"
-                        f"{'='*50}\n"
-                        f"{data[:1000]}{'...' if len(data) > 1000 else ''}\n"
-                        f"{'='*50}"
-                    )
-                    return False, error_msg
+            outcome = self.sub_manager.apply_subscription_update(sub["id"], url, valid_keys, res["sub_info"])
+            for line in outcome.get("log", []):
+                self.log_signal.emit(fix_emojis(line))
+            self.keys_changed.emit()   # поток -> GUI (queued connection)
+            if outcome["ok"]:
+                return True, (f"Обновлено: +{outcome['added']}, изменено {outcome['updated']}, "
+                              f"всего: {sub.get('key_count', len(valid_keys))}")
+            if looks_like_web_page(data):
+                return False, "Сервер вернул веб-страницу вместо подписки (проверьте ссылку)"
+            if recognized or outcome.get("empty") is None:
+                return False, outcome["reason"]
+            return False, (f"❌ {outcome['reason']}.\nСырой ответ сервера:\n{'='*50}\n"
+                           f"{data[:1000]}{'...' if len(data) > 1000 else ''}\n{'='*50}")
+        except SubFetchError as e:
+            return False, f"Не удалось скачать подписку: {e}"
         except Exception as e:
-            return False, f"Ошибка: {str(e)}"
+            return False, f"Ошибка: {redact_urls(str(e), url)}"
 
     def run(self):
         while self.running:
@@ -4989,6 +5836,15 @@ class TunnelingSettingsDialog(QDialog):
 #==================================================================================================
 # ДИАЛОГ УПРАВЛЕНИЯ ПОДПИСКАМИ
 #==================================================================================================
+
+def _tri_combo(value, on_text, off_text):
+    cb = QComboBox()
+    cb.addItem("По умолчанию", None)
+    cb.addItem(on_text, True)
+    cb.addItem(off_text, False)
+    cb.setCurrentIndex({None: 0, True: 1, False: 2}.get(value if isinstance(value, bool) else None, 0))
+    return cb
+
 class SubscriptionDialog(QDialog):
     def __init__(self, sub_manager: SubscriptionManager, parent=None):
         super().__init__(parent)
@@ -5008,16 +5864,17 @@ class SubscriptionDialog(QDialog):
         self.name_input = QLineEdit()
         self.name_input.setPlaceholderText("Название (опционально)")
         self.interval_spin = QSpinBox()
-        self.interval_spin.setRange(MIN_UPDATE_INTERVAL // 60, 1440)
+        self.interval_spin.setRange(0, 1440)
+        self.interval_spin.setSpecialValueText("Глобальный")
         self.interval_spin.setValue(DEFAULT_UPDATE_INTERVAL // 60)
         self.interval_spin.setSuffix(" мин")
-        self.hwid_check = QCheckBox(fix_emojis("🔑 Передавать HWID при обновлении"))
-        self.hwid_check.setChecked(True)
-        self.hwid_check.setToolTip(fix_emojis("При обновлении подписки будут переданы заголовки x-hwid, x-device-os и др."))
+        self.interval_spin.setToolTip("Минимум 30 минут. «Глобальный» — интервал из «Настройки подписок».")
+        self.hwid_check = _tri_combo(None, "Передавать", "Не передавать")
+        self.hwid_check.setToolTip(fix_emojis("Заголовки x-hwid, x-device-os, x-ver-os, x-device-model. По умолчанию — глобальная настройка."))
         form_layout.addRow("URL:", self.url_input)
         form_layout.addRow("Название:", self.name_input)
         form_layout.addRow("Интервал:", self.interval_spin)
-        form_layout.addRow(self.hwid_check)
+        form_layout.addRow(fix_emojis("🔑 HWID:"), self.hwid_check)
         add_btn = QPushButton(fix_emojis("➕ Добавить подписку"))
         add_btn.clicked.connect(self._add_subscription)
         form_layout.addRow(add_btn)
@@ -5032,10 +5889,13 @@ class SubscriptionDialog(QDialog):
         btn_layout = QHBoxLayout()
         self.btn_refresh = QPushButton(fix_emojis("🔄 Обновить сейчас"))
         self.btn_refresh.clicked.connect(self._force_update_selected)
+        self.btn_details = QPushButton(fix_emojis("ℹ️ Подробности"))
+        self.btn_details.clicked.connect(self._show_details)
         self.btn_delete = QPushButton(fix_emojis("🗑️ Удалить"))
         self.btn_delete.clicked.connect(self._delete_selected)
         self.btn_delete.setStyleSheet("background-color: #FF1800; color: white;")
         btn_layout.addWidget(self.btn_refresh)
+        btn_layout.addWidget(self.btn_details)
         btn_layout.addWidget(self.btn_delete)
         list_layout.addLayout(btn_layout)
         layout.addWidget(list_group)
@@ -5053,10 +5913,22 @@ class SubscriptionDialog(QDialog):
             else:
                 last_str = "никогда"
             status = "✅ " if sub.get("enabled", True) else "⏸️ "
-            hwid_status = "🔑" if sub.get("send_hwid", True) else "🚫"
+            hwid_status = "🔑" if resolve_identity(sub)["send_hwid"] else "🚫"
             text = f"{status}{sub.get('name', 'Без названия')}\n"
             text += f"🔗 {sub['url'][:40]}...\n"
             text += f"📊 Ключей: {sub.get('key_count', 0)} | 🕐 Обновлено: {last_str} | {hwid_status} HWID"
+            si = sub.get("sub_info") or {}
+            extra = []
+            if si.get("has_quota"):
+                used = quota_size(sub_info_used(si))
+                extra.append(f"📶 {used} / {quota_size(si['total'])}" if si.get("total", 0) > 0 else f"📶 {used}")
+            if si.get("expire", 0) > 0:
+                extra.append(("⚠️ " if expiry_urgent(si["expire"]) else "⏳ ") + expiry_text(si["expire"]))
+            ann = announcement_text(si)
+            if ann and announcement_hash(ann) != sub.get("announce_seen", ""):
+                extra.append("🔔 Есть объявление")
+            if extra:
+                text += "\n" + " | ".join(extra)
             text = fix_emojis(text)
             item = QListWidgetItem(text)
             item.setData(Qt.ItemDataRole.UserRole, sub["id"])
@@ -5068,8 +5940,11 @@ class SubscriptionDialog(QDialog):
             QMessageBox.warning(self, fix_emojis("Ошибка"), fix_emojis("Введите корректный URL подписки!"))
             return
         name = self.name_input.text().strip() or f"Подписка {len(self.sub_manager.subscriptions) + 1}"
-        interval = self.interval_spin.value() * 60
-        send_hwid = self.hwid_check.isChecked()
+        minutes = self.interval_spin.value()
+        if 0 < minutes < MIN_SUB_INTERVAL_MIN:
+            minutes = MIN_SUB_INTERVAL_MIN
+        interval = minutes * 60
+        send_hwid = self.hwid_check.currentData()
         new_sub = self.sub_manager.add_subscription(url, interval, send_hwid)
         if name != new_sub["name"]:
             self.sub_manager.update_subscription(new_sub["id"], name=name)
@@ -5079,8 +5954,18 @@ class SubscriptionDialog(QDialog):
         QMessageBox.information(
             self,
             fix_emojis("Успех"),
-            fix_emojis(f"Подписка добавлена!\n🔑 Передача HWID: {'включена' if send_hwid else 'выключена'}")
+            fix_emojis("Подписка добавлена!\n🔑 Передача HWID: " + {None: "по умолчанию", True: "включена", False: "выключена"}[send_hwid])
         )
+
+    def _show_details(self):
+        item = self.sub_list.currentItem()
+        if not item:
+            QMessageBox.warning(self, fix_emojis("Внимание"), fix_emojis("Выберите подписку!"))
+            return
+        sub = self.sub_manager.get_subscription(item.data(Qt.ItemDataRole.UserRole))
+        if sub:
+            show_subscription_details(self, self.sub_manager, sub)
+            self._load_subscriptions()
 
     def _edit_subscription(self, item: QListWidgetItem):
         sub_id = item.data(Qt.ItemDataRole.UserRole)
@@ -5089,41 +5974,82 @@ class SubscriptionDialog(QDialog):
             return
         dialog = QDialog(self)
         dialog.setWindowTitle(fix_emojis(f"Редактировать: {sub.get('name', 'Подписка')}"))
+        dialog.setMinimumWidth(480)
         layout = QFormLayout(dialog)
+        name_edit = QLineEdit(sub.get("name", ""))
         interval_spin = QSpinBox()
-        interval_spin.setRange(MIN_UPDATE_INTERVAL // 60, 1440)
-        interval_spin.setValue(sub.get("update_interval", DEFAULT_UPDATE_INTERVAL) // 60)
+        interval_spin.setRange(0, 1440)
+        interval_spin.setSpecialValueText("Глобальный")
         interval_spin.setSuffix(" мин")
-        enabled_check = QCheckBox(fix_emojis("Включено"))
+        interval_spin.setValue(int(sub.get("update_interval") or 0) // 60)
+        interval_spin.setToolTip("Минимум 30 минут. «Глобальный» — интервал из «Настройки подписок».")
+        respect_combo = _tri_combo(sub.get("respect_server_interval"), "Да", "Нет")
+        respect_combo.setToolTip("Учитывать интервал обновления, который присылает сервер (profile-update-interval).")
+        enabled_check = QCheckBox(fix_emojis("Автообновление включено"))
         enabled_check.setChecked(sub.get("enabled", True))
-        hwid_check = QCheckBox(fix_emojis("🔑 Передавать HWID"))
-        hwid_check.setChecked(sub.get("send_hwid", True))
-        hwid_check.setToolTip(fix_emojis("При обновлении подписки будут переданы заголовки x-hwid"))
+        hwid_combo = _tri_combo(sub.get("send_hwid"), "Передавать", "Не передавать")
+        ua_edit = QLineEdit(sub.get("user_agent", "") or "")
+        ua_edit.setPlaceholderText("по умолчанию — из настроек User-Agent")
+        hwid_edit = QLineEdit(sub.get("hwid", "") or "")
+        os_edit = QLineEdit(sub.get("hwid_os", "") or "")
+        osver_edit = QLineEdit(sub.get("hwid_os_version", "") or "")
+        model_edit = QLineEdit(sub.get("hwid_model", "") or "")
+        for e in (hwid_edit, os_edit, osver_edit, model_edit):
+            e.setPlaceholderText("по умолчанию")
+        tls_combo = QComboBox()
+        for label, val in (("Авто", "auto"), ("TLS 1.2", "1.2"), ("TLS 1.3", "1.3")):
+            tls_combo.addItem(label, val)
+        tls_combo.setCurrentIndex(max(0, tls_combo.findData(sub.get("tls_version", "auto"))))
+        keep_check = QCheckBox("Оставлять рабочие ключи, пропавшие из подписки")
+        keep_check.setChecked(bool(sub.get("keep_working")))
+        card_check = QCheckBox("Показывать карточку подписки в главном окне")
+        card_check.setChecked(not sub.get("hide_card"))
+        layout.addRow("Название:", name_edit)
         layout.addRow(fix_emojis("Интервал обновления:"), interval_spin)
+        layout.addRow("Интервал сервера:", respect_combo)
         layout.addRow(enabled_check)
-        layout.addRow(hwid_check)
+        layout.addRow(fix_emojis("🔑 HWID:"), hwid_combo)
+        layout.addRow("HWID:", hwid_edit)
+        layout.addRow("ОС:", os_edit)
+        layout.addRow("Версия ОС:", osver_edit)
+        layout.addRow("Модель:", model_edit)
+        layout.addRow("User-Agent:", ua_edit)
+        layout.addRow("TLS:", tls_combo)
+        layout.addRow(keep_check)
+        layout.addRow(card_check)
+
+        def save():
+            minutes = interval_spin.value()
+            if 0 < minutes < MIN_SUB_INTERVAL_MIN:
+                minutes = MIN_SUB_INTERVAL_MIN
+            self.sub_manager.update_subscription(
+                sub_id,
+                name=name_edit.text().strip() or sub.get("name", ""),
+                update_interval=minutes * 60,
+                respect_server_interval=respect_combo.currentData(),
+                enabled=enabled_check.isChecked(),
+                send_hwid=hwid_combo.currentData(),
+                user_agent=ua_edit.text().strip(),
+                hwid=hwid_edit.text().strip(),
+                hwid_os=os_edit.text().strip(),
+                hwid_os_version=osver_edit.text().strip(),
+                hwid_model=model_edit.text().strip(),
+                tls_version=tls_combo.currentData(),
+                keep_working=keep_check.isChecked(),
+                hide_card=not card_check.isChecked(),
+            )
+            self._load_subscriptions()
+            dialog.accept()
+
         btn_layout = QHBoxLayout()
         save_btn = QPushButton("Сохранить")
-        save_btn.clicked.connect(
-            lambda: self._save_edit(sub_id, interval_spin.value(),
-                                    enabled_check.isChecked(), hwid_check.isChecked(), dialog)
-        )
+        save_btn.clicked.connect(save)
         cancel_btn = QPushButton("Отмена")
         cancel_btn.clicked.connect(dialog.reject)
         btn_layout.addWidget(save_btn)
         btn_layout.addWidget(cancel_btn)
         layout.addRow(btn_layout)
         dialog.exec()
-
-    def _save_edit(self, sub_id: str, interval_min: int, enabled: bool, send_hwid: bool, dialog: QDialog):
-        self.sub_manager.update_subscription(
-            sub_id,
-            update_interval=interval_min * 60,
-            enabled=enabled,
-            send_hwid=send_hwid
-        )
-        self._load_subscriptions()
-        dialog.accept()
 
     def _delete_selected(self):
         item = self.sub_list.currentItem()
@@ -5821,7 +6747,7 @@ class XrayClient(QMainWindow):
         self._net_tasks = set()
         self._updating_sub_urls = set()
         self._geo_update_running = False
-        self.setWindowTitle(fix_emojis("Bobcat Proxy 3.3 pre2 - Прокси отключен"))
+        self.setWindowTitle(fix_emojis("Bobcat Proxy 3.3 pre3 - Прокси отключен"))
         self.setFont(QFont("Arial"))
         self.setMinimumSize(950, 700)
 
@@ -5921,7 +6847,7 @@ class XrayClient(QMainWindow):
             self.version_label.setText(fix_emojis(full_text))
         is_active = bool(self.xray_thread and self.xray_thread.isRunning())
         state = "ВКЛЮЧЕН" if is_active else "Прокси отключен"
-        self.setWindowTitle(fix_emojis(f"Bobcat Proxy 3.3 pre2 - {state}"))
+        self.setWindowTitle(fix_emojis(f"Bobcat Proxy 3.3 pre3 - {state}"))
         return XRAY_VERSION
 
     def _setup_icon(self, theme: str):
@@ -6393,9 +7319,9 @@ class XrayClient(QMainWindow):
             f"OS Version: {metadata['ver_os']}\n"
             f"Device Model: {metadata['device_model']}\n\n"
             f"ℹ️ HWID генерируется автоматически:\n"
-            f"• Формат: UUID (8-4-4-4-12)\n"
-            f"• Алгоритм: SHA-256 с солью 'bobcat_hwid_'\n"
-            f"• Основа: уникальные характеристики устройства\n\n"
+            f"• Формат: идентификатор машины как есть (как в Throne)\n"
+            f"• Источник: MachineGuid / machine-id / IOPlatformUUID\n"
+            f"• Без machine-id: сохранённый случайный ID в папке данных\n\n"
             f"📌 Используется для идентификации клиента на сервере\n"
             f"и отправляется в заголовках x-hwid при обновлении подписок."
         )
@@ -6573,6 +7499,8 @@ class XrayClient(QMainWindow):
         self.key_selector_sub.setEditable(False)
         self.key_selector_sub.currentIndexChanged.connect(
             lambda: self._on_key_selected_tab("subscription"))
+        self.sub_info_card = SubscriptionInfoCard(self.sub_manager, self)
+        sub_layout.addWidget(self.sub_info_card)
         sub_layout.addWidget(self.key_selector_sub)
         self.sub_filter = QComboBox()
         self.sub_filter.addItem(fix_emojis("Все подписки"))
@@ -6822,6 +7750,10 @@ class XrayClient(QMainWindow):
         update_proxy_action.triggered.connect(self.show_update_via_proxy_settings)
         menu.addAction(update_proxy_action)
 
+        sub_settings_action = QAction(fix_emojis("📡 Настройки подписок"), self)
+        sub_settings_action.triggered.connect(self.show_subscription_settings)
+        menu.addAction(sub_settings_action)
+
         doh_action = QAction(fix_emojis("🌐 DNS over HTTPS (DoH)"), self)
         doh_action.triggered.connect(self.show_doh_settings)
         menu.addAction(doh_action)
@@ -6865,6 +7797,20 @@ class XrayClient(QMainWindow):
         about_action.triggered.connect(self.show_about)
         menu.addAction(about_action)
         menu.exec(self.btn_settings.mapToGlobal(self.btn_settings.rect().bottomLeft()))
+
+    def show_subscription_settings(self):
+        if SubscriptionSettingsDialog(self).exec() == QDialog.DialogCode.Accepted:
+            self.append_log(fix_emojis("📡 Настройки подписок сохранены"))
+            self._update_sub_card()
+
+    def _update_sub_card(self):
+        card = getattr(self, "sub_info_card", None)
+        if card is None:
+            return
+        idx = self.sub_filter.currentIndex()
+        url = self.sub_filter.itemData(idx) if idx > 0 else None
+        sub = next((x for x in self.sub_manager.subscriptions if x.get("url") == url), None) if url else None
+        card.set_subscription(sub["id"] if sub else None)
 
     def show_clash_parser_settings(self):
         """Открывает диалог выбора парсера Clash и пишет выбранный режим в лог."""
@@ -6958,7 +7904,7 @@ class XrayClient(QMainWindow):
         doh_status = "включён" if doh_settings.get("enabled") else "выключен"
         QMessageBox.information(
             self, fix_emojis("О программе"),
-            fix_emojis(f"Bobcat Proxy 3.3 pre2   \n\n"
+            fix_emojis(f"Bobcat Proxy 3.3 pre3   \n\n"
                        f"Клиент для Xray-core с поддержкой:\n"
                        f"• VLESS/VMess/Trojan\n"
                        f"• Hysteria / Hysteria2\n"
@@ -7127,6 +8073,7 @@ class XrayClient(QMainWindow):
         has_keys = len(self.sub_manager.keys) > 0
         self.btn_delete_selected.setEnabled(has_keys)
         self.btn_delete_all.setEnabled(has_keys)
+        self._update_sub_card()
         self._update_status_info()
 
     def _get_sub_name_by_url(self, url: str) -> str:
@@ -7166,6 +8113,7 @@ class XrayClient(QMainWindow):
             self._fill_key_combo(combo, keys, saved_id, self._get_key_display_mode(), add_sub_name=True)
         finally:
             combo.blockSignals(prev_blocked)
+        self._update_sub_card()
         self._update_status_info()
 
     def refresh_subs_list(self):
@@ -7402,30 +8350,12 @@ class XrayClient(QMainWindow):
         self.append_log(fix_emojis("📥 Импорт подписки..."))
         log = self.log_requested.emit   # thread-safe
 
+        use_proxy = load_update_via_proxy_settings()
+        proxy_running = is_proxy_running(self)
+
         def work():
-            metadata = get_hwid_metadata()
-            req = urllib.request.Request(
-                url,
-                headers={
-                    'User-Agent': get_current_useragent(),
-                    'x-hwid': metadata['hwid'],
-                    'x-device-os': metadata['device_os'],
-                    'x-ver-os': metadata['ver_os'],
-                    'x-device-model': metadata['device_model']
-                }
-            )
-            if doh_enabled_for_subscriptions():
-                log(fix_emojis("🌐 Импорт через DoH"))
-                with DoHContext(timeout=load_doh_settings().get("timeout", 10)) as doh_opener:
-                    if doh_opener is not None:
-                        with doh_opener.open(req, timeout=30) as response:
-                            data = response.read().decode('utf-8')
-                    else:
-                        with URL_OPENER.open(req, timeout=30) as response:
-                            data = response.read().decode('utf-8')
-            else:
-                with URL_OPENER.open(req, timeout=30) as response:
-                    data = response.read().decode('utf-8')
+            res = fetch_subscription(url, resolve_identity(), use_proxy, proxy_running, log)
+            data = res["text"]
             # SS-removed: один раз за импорт сообщаем о пропуске ss://
             if _contains_ss_link(data):
                 log(fix_emojis("ℹ️ Shadowsocks пропущен (не поддерживается)"))
@@ -7482,8 +8412,8 @@ class XrayClient(QMainWindow):
         if url in self._updating_sub_urls:
             self.append_log(fix_emojis("⏳ Обновление этой подписки уже выполняется"))
             return
-        send_hwid = sub.get("send_hwid", True)
-        hwid_status = "🔑 с HWID" if send_hwid else "🚫 без HWID"
+        ident_preview = resolve_identity(sub)
+        hwid_status = "🔑 с HWID" if ident_preview["send_hwid"] else "🚫 без HWID"
         self.append_log(fix_emojis(f"🔄 Обновление: {sub.get('name', sub['url'])} {hwid_status}"))
         self._sync_protected_ids()   # актуальный выбор перед обновлением
         # состояние, зависящее от GUI/потоков, читаем здесь, в главном потоке
@@ -7491,64 +8421,35 @@ class XrayClient(QMainWindow):
         proxy_running = is_proxy_running(self)
         log = self.log_requested.emit   # thread-safe
         self._updating_sub_urls.add(url)
+        if self.sub_manager.get_subscription(sub["id"]) is not None:
+            self.sub_manager._auto_attempts = getattr(self.sub_manager, "_auto_attempts", {})
+            self.sub_manager._auto_attempts[sub["id"]] = time.time()
 
         def work():
-            headers = {
-                'User-Agent': get_current_useragent()
-            }
-            if send_hwid:
-                metadata = get_hwid_metadata()
-                headers['x-hwid'] = metadata['hwid']
-                headers['x-device-os'] = metadata['device_os']
-                headers['x-ver-os'] = metadata['ver_os']
-                headers['x-device-model'] = metadata['device_model']
-                log(fix_emojis(f"🔑 Отправлен HWID: {metadata['hwid'][:8]}..."))
-            if use_proxy and proxy_running:
-                proxy_handler = urllib.request.ProxyHandler({
-                    'http': f'socks5h://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}',
-                    'https': f'socks5h://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}'
-                })
-                opener = urllib.request.build_opener(proxy_handler)
-                log(fix_emojis("🔌 Обновление через VPN"))
-                req = urllib.request.Request(sub["url"], headers=headers)
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-                with opener.open(req, timeout=30, context=ctx) as response:
-                    data = response.read().decode('utf-8')
-            elif doh_enabled_for_subscriptions():
-                log(fix_emojis("🌐 Обновление через DoH"))
-                req = urllib.request.Request(sub["url"], headers=headers)
-                with DoHContext(timeout=load_doh_settings().get("timeout", 10)) as doh_opener:
-                    if doh_opener is not None:
-                        with doh_opener.open(req, timeout=30) as response:
-                            data = response.read().decode('utf-8')
-                    else:
-                        with URL_OPENER.open(req, timeout=30) as response:
-                            data = response.read().decode('utf-8')
-            else:
-                opener = URL_OPENER
-                if use_proxy and not proxy_running:
-                    log(fix_emojis("⚠️ VPN выключен, обновление напрямую"))
-                req = urllib.request.Request(sub["url"], headers=headers)
-                with opener.open(req, timeout=30) as response:
-                    data = response.read().decode('utf-8')
-            return self._parse_subscription_data(data)
+            ident = resolve_identity(sub)
+            res = fetch_subscription(url, ident, use_proxy, proxy_running, log, sub.get("name", ""))
+            if ident["send_hwid"] and ident["device"].get("hwid"):
+                log(fix_emojis(f"🔑 Отправлен HWID: {ident['device']['hwid'][:8]}..."))
+            keys = self._parse_subscription_data(res["text"])
+            return keys, res["sub_info"], looks_like_web_page(res["text"])
 
-        def finish(valid_keys):
+        def finish(result):
             self._updating_sub_urls.discard(url)
-            if valid_keys:
-                count = self.sub_manager.add_keys_from_subscription(url, valid_keys)
-                self.append_log(fix_emojis(f"✅ {sub.get('name', 'Подписка')}: +{count} новых, всего: {len(valid_keys)}"))
-                removed = getattr(self.sub_manager, "last_removed_count", 0)
-                if removed:
-                    self.append_log(fix_emojis(f"⚠️ Пропало из подписки: {removed} (оставлены с пометкой)"))
-                deleted = getattr(self.sub_manager, "last_deleted_count", 0)
-                if deleted:
-                    self.append_log(fix_emojis(f"🧹 Автоочистка: удалено {deleted} неиспользованных ключей"))
-                self.refresh_keys_list()
+            valid_keys, info, is_web = result
+            outcome = self.sub_manager.apply_subscription_update(sub["id"], url, valid_keys, info)
+            name = sub.get("name", "Подписка")
+            if outcome["ok"]:
+                self.append_log(fix_emojis(
+                    f"✅ {name}: +{outcome['added']} новых, изменено {outcome['updated']}, всего: {len(valid_keys)}"))
+                for line in outcome["log"]:
+                    self.append_log(fix_emojis(line))
+            elif is_web:
+                self.append_log(fix_emojis(f"⚠️ {name}: сервер вернул веб-страницу вместо подписки (проверьте ссылку)"))
             else:
-                self.append_log(fix_emojis(f"⚠️ Не удалось распознать формат данных от сервера"))
+                self.append_log(fix_emojis(f"⚠️ {name}: {outcome['reason']}"))
+                if outcome.get("info_saved"):
+                    self.append_log(fix_emojis("ℹ️ Данные подписки (трафик, срок, объявление) сохранены"))
+            self.refresh_keys_list()
 
         def fail(err):
             self._updating_sub_urls.discard(url)
@@ -8153,7 +9054,7 @@ class XrayClient(QMainWindow):
         if is_active:
             self.btn_power.setText(fix_emojis("ВЫКЛЮЧИТЬ"))
             self.btn_power.setStyleSheet(self.btn_power_off_style)
-            self.setWindowTitle(fix_emojis("Bobcat Proxy 3.3 pre2 - ВКЛЮЧЕН"))
+            self.setWindowTitle(fix_emojis("Bobcat Proxy 3.3 pre3 - ВКЛЮЧЕН"))
             self.key_selector_all.setEnabled(False)
             self.key_selector_manual.setEnabled(False)
             self.key_selector_sub.setEnabled(False)
@@ -8175,7 +9076,7 @@ class XrayClient(QMainWindow):
                 QPushButton { background-color:#00F267;color:white;border-radius:75px;
                     font-size:20px;font-weight:bold;border:4px solid #27ae60; }
                 QPushButton:hover { background-color:#27ae60; }""")
-            self.setWindowTitle(fix_emojis("Bobcat Proxy 3.3 pre2 - Прокси отключен"))
+            self.setWindowTitle(fix_emojis("Bobcat Proxy 3.3 pre3 - Прокси отключен"))
             self.key_selector_all.setEnabled(True)
             self.key_selector_manual.setEnabled(True)
             self.key_selector_sub.setEnabled(True)
