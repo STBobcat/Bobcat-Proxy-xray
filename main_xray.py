@@ -1,4 +1,3 @@
-# не тестировалась вообще 
 from datetime import datetime, timedelta
 import re
 import html
@@ -2571,6 +2570,90 @@ def load_geosite_domains(file_path: str, mode_key: str) -> List[str]:
             return ["geosite:ru "]
     return domains
 
+# ---------------------------------------------------------------- Xray-core v26.12.22
+def build_hysteria2_parts(host, port, auth, sni, up='', down='', obfs='', obfs_password=''):
+    """settings и streamSettings для outbound Hysteria2 (protocol "hysteria", version 2)."""
+    stream = {"network": "hysteria", "security": "tls",
+              "tlsSettings": {"serverName": sni, "alpn": ["h3"]},
+              "hysteriaSettings": {"version": 2, "auth": auth}}
+    finalmask = {}
+    if obfs:
+        if obfs != "salamander":
+            raise ValueError(f"Неподдерживаемый obfs Hysteria2: {obfs}")
+        finalmask["udp"] = [{"type": "salamander", "settings": {"password": obfs_password}}]
+    rates = {}
+    for key, value in (("brutalUp", up), ("brutalDown", down)):
+        value = str(value or "").strip()
+        if value:
+            # число без единиц Xray считает битами в секунду
+            rates[key] = f"{value} mbps" if value.replace('.', '', 1).isdigit() else value
+    if rates:
+        finalmask["quicParams"] = rates
+    if finalmask:
+        stream["finalmask"] = finalmask
+    return {"version": 2, "address": host, "port": port}, stream
+
+
+def migrate_outbounds(config: dict) -> List[str]:
+    """Переводит outbounds старого формата в плоский (меняет config на месте).
+    Возвращает предупреждения. Бросает ValueError, если перевести нельзя."""
+    warnings = []
+    if not isinstance(config, dict):
+        return warnings
+    for ob in config.get("outbounds") or []:
+        if not isinstance(ob, dict):
+            continue
+        proto = str(ob.get("protocol", "")).lower()
+        settings = ob.get("settings")
+        if not isinstance(settings, dict):
+            continue
+        name = ob.get("tag") or proto
+        if proto in ("vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "hysteria2"):
+            mux = ob.pop("mux", None)
+            if isinstance(mux, dict) and mux.get("enabled"):
+                warnings.append(f"{name}: mux отключён (в v26.12.22 он настраивается иначе)")
+        servers = settings.pop("vnext", None) or settings.pop("servers", None)
+        if servers:
+            if len(servers) > 1:
+                warnings.append(f"{name}: из {len(servers)} серверов оставлен первый")
+            server = dict(servers[0])
+            users = server.pop("users", None)
+            if users:
+                if len(users) > 1:
+                    warnings.append(f"{name}: из {len(users)} пользователей оставлен первый")
+                server.update(users[0])
+            settings.update(server)
+        if proto in ("vless", "vmess", "trojan"):
+            settings.pop("alterId", None)
+            if not settings.get("flow") or proto == "trojan":
+                settings.pop("flow", None)
+        stream = ob.get("streamSettings") or {}
+        tls = stream.get("tlsSettings")
+        if isinstance(tls, dict) and not tls.get("allowInsecure"):
+            tls.pop("allowInsecure", None)
+        if proto == "hysteria2" or (proto == "hysteria" and "auth" in settings):
+            if proto == "hysteria" and settings.get("version") != 2 and stream.get("network") != "hysteria":
+                raise ValueError("Hysteria v1 не поддерживается Xray-core")
+            obfs = stream.get("hysteria2Settings") or stream.get("hysteriaSettings") or {}
+            new_settings, new_stream = build_hysteria2_parts(
+                settings.get("address"), settings.get("port"), settings.get("auth", ""),
+                (tls or {}).get("serverName") or settings.get("address"),
+                settings.get("up"), settings.get("down"),
+                obfs.get("obfs", ""), obfs.get("obfsPassword", ""))
+            if "sockopt" in stream:
+                new_stream["sockopt"] = stream["sockopt"]
+            ob.update(protocol="hysteria", settings=new_settings, streamSettings=new_stream)
+    if "reverse" in config:
+        warnings.append('секция "reverse" новым ядром не читается')
+    return warnings
+
+
+def outbound_address(settings: dict) -> str:
+    """Адрес сервера из плоского или старого формата."""
+    old = settings.get("vnext") or settings.get("servers")
+    return (old[0] if old else settings).get("address", "???")
+
+
 def parse_key_for_display(key_string: str) -> Dict[str, str]:
     result = {"protocol ": "??? ", "address ": "??? ", "transport ": "??? ", "hashtag ": " "}
     try:
@@ -2581,10 +2664,7 @@ def parse_key_for_display(key_string: str) -> Dict[str, str]:
                 if ob.get("tag ") == "proxy ":
                     result["protocol "] = ob.get("protocol ", "unknown ").upper()
                     settings = ob.get("settings ", {})
-                    if "vnext " in settings and settings["vnext "]:
-                        result["address "] = settings["vnext "][0].get("address ", "??? ")
-                    elif "servers " in settings and settings["servers "]:
-                        result["address "] = settings["servers "][0].get("address ", "??? ")
+                    result["address "] = outbound_address(settings)
                     stream = ob.get("streamSettings ", {})
                     result["transport "] = stream.get("network ", "tcp ").upper()
                     tag = ob.get("tag ", " ")
@@ -6393,12 +6473,8 @@ class ServerChecker(QThread):
                 for ob in outbounds:
                     if ob.get("tag") == "proxy":
                         settings = ob.get("settings", {})
-                        if "vnext" in settings and settings["vnext"]:
-                            addr = settings["vnext"][0].get("address", "???")
-                            return f"{addr}"
-                        elif "servers" in settings and settings["servers"]:
-                            addr = settings["servers"][0].get("address", "???")
-                            return f"{addr}"
+                        addr = outbound_address(settings)
+                        return f"{addr}"
             except:
                 pass
             return f"JSON #{index+1}"
@@ -6442,6 +6518,7 @@ class ServerChecker(QThread):
 
     def _outbounds_from_json_config(self, config: dict, tag: str) -> list:
         clone = lambda x: json.loads(json.dumps(x))
+        migrate_outbounds(config)  # v26.12.22: старый JSON -> плоский формат
         outbounds = config.get("outbounds") if isinstance(config, dict) else None
         if not isinstance(outbounds, list) or not outbounds:
             raise ValueError("В JSON-конфиге нет outbounds")
@@ -6516,8 +6593,10 @@ class ServerChecker(QThread):
             stream["wsSettings"] = {"path": path, "headers": {"Host": host} if host else {}}
         elif net == "grpc":
             stream["grpcSettings"] = {"serviceName": get('serviceName', path)}
-        settings = {"vnext": [{"address": address, "port": port, "users": [{
-            "id": user_id, "encryption": "none", "flow": flow if flow else None}]}]}
+        # v26.12.22: плоские settings без vnext/users
+        settings = {"address": address, "port": port, "id": user_id, "encryption": "none"}
+        if flow:
+            settings["flow"] = flow
         return {"protocol": "vless", "settings": settings, "streamSettings": stream}
 
     def _build_vmess_outbound(self, key_string: str) -> dict:
@@ -6529,7 +6608,6 @@ class ServerChecker(QThread):
         address = vmess.get('add', '')
         port = int(vmess.get('port', 443))
         user_id = vmess.get('id', '')
-        aid = int(vmess.get('aid', 0))
         net = vmess.get('net', 'tcp')
         sni = vmess.get('sni', '') or vmess.get('host', '') or address
         fp = vmess.get('fp', 'chrome')
@@ -6547,8 +6625,8 @@ class ServerChecker(QThread):
                                     "headers": {"Host": vmess.get('host', '') or sni}}
         elif net == "grpc":
             stream["grpcSettings"] = {"serviceName": vmess.get('path', 'grpc')}
-        settings = {"vnext": [{"address": address, "port": port, "users": [{
-            "id": user_id, "alterId": aid, "security": "auto"}]}]}
+        # v26.12.22: плоские settings; alterId больше не используется
+        settings = {"address": address, "port": port, "id": user_id, "security": "auto"}
         return {"protocol": "vmess", "settings": settings, "streamSettings": stream}
 
     def _build_trojan_outbound(self, key_string: str) -> dict:
@@ -6590,35 +6668,26 @@ class ServerChecker(QThread):
             stream["wsSettings"] = {"path": path, "headers": {"Host": host} if host else {}}
         elif net == "grpc":
             stream["grpcSettings"] = {"serviceName": get('serviceName', path)}
-        settings = {"servers": [{"address": address, "port": port, "password": password}]}
+        settings = {"address": address, "port": port, "password": password}  # v26.12.22
         return {"protocol": "trojan", "settings": settings, "streamSettings": stream}
 
     # SS-removed: построитель SS-outbound для проверки серверов удалён
 
     def _build_hysteria_outbound(self, key_string: str) -> dict:
-        from urllib.parse import urlparse, parse_qs
-        parsed = urlparse(key_string)
+        if not key_string.startswith("hysteria2://"):
+            raise ValueError("Hysteria v1 не поддерживается Xray-core")
+        parsed = urllib.parse.urlparse(key_string)
         if not parsed.hostname or not parsed.port:
             raise ValueError("Некорректный формат Hysteria-ключа")
-        host = parsed.hostname
-        port = parsed.port
-        params = parse_qs(parsed.query)
+        params = urllib.parse.parse_qs(parsed.query)
         get = lambda n, d='': params.get(n, [d])[0]
         if get('insecure', '0') == '1':
             raise ValueError("Небезопасный ключ (insecure) — пропущен")
-        auth = get('auth', '')
-        peer = get('peer', '') or host
-        up = get('up', '10')
-        down = get('down', '50')
-        obfs = get('obfs', '')
-        obfs_password = get('obfs-password', '')
-        stream = {"network": "udp", "security": "tls",
-                  "tlsSettings": {"allowInsecure": False, "serverName": peer}}
-        if obfs:
-            stream["hysteriaSettings"] = {"obfs": obfs, "obfsPassword": obfs_password}
-        settings = {"servers": [{"address": host, "port": port, "auth": auth, "up": up, "down": down}]}
-        protocol = "hysteria2" if key_string.startswith("hysteria2://") else "hysteria"
-        return {"protocol": protocol, "settings": settings, "streamSettings": stream}
+        auth = urllib.parse.unquote(parsed.netloc.rsplit('@', 1)[0]) if '@' in parsed.netloc else get('auth')
+        settings, stream = build_hysteria2_parts(
+            parsed.hostname, parsed.port, auth, get('sni') or get('peer') or parsed.hostname,
+            get('up'), get('down'), get('obfs'), get('obfs-password'))
+        return {"protocol": "hysteria", "settings": settings, "streamSettings": stream}
 
 #==================================================================================================
 # ДИАЛОГ РЕЗУЛЬТАТОВ ПРОВЕРКИ СЕРВЕРОВ
@@ -6679,12 +6748,8 @@ class CheckResultDialog(QDialog):
                 for ob in outbounds:
                     if ob.get("tag") == "proxy":
                         settings = ob.get("settings", {})
-                        if "vnext" in settings and settings["vnext"]:
-                            addr = settings["vnext"][0].get("address", "???")
-                            return f"JSON: {addr}"
-                        elif "servers" in settings and settings["servers"]:
-                            addr = settings["servers"][0].get("address", "???")
-                            return f"JSON: {addr}"
+                        addr = outbound_address(settings)
+                        return f"JSON: {addr}"
             except:
                 pass
             return f"JSON #{index+1}"
@@ -6747,7 +6812,7 @@ class XrayClient(QMainWindow):
         self._net_tasks = set()
         self._updating_sub_urls = set()
         self._geo_update_running = False
-        self.setWindowTitle(fix_emojis("Bobcat Proxy 3.3  - Прокси отключен"))
+        self.setWindowTitle(fix_emojis("Bobcat Proxy 3.4  - Прокси отключен"))
         self.setFont(QFont("Arial"))
         self.setMinimumSize(950, 700)
 
@@ -6847,7 +6912,7 @@ class XrayClient(QMainWindow):
             self.version_label.setText(fix_emojis(full_text))
         is_active = bool(self.xray_thread and self.xray_thread.isRunning())
         state = "ВКЛЮЧЕН" if is_active else "Прокси отключен"
-        self.setWindowTitle(fix_emojis(f"Bobcat Proxy 3.3 - {state}"))
+        self.setWindowTitle(fix_emojis(f"Bobcat Proxy 3.4 - {state}"))
         return XRAY_VERSION
 
     def _setup_icon(self, theme: str):
@@ -7278,7 +7343,7 @@ class XrayClient(QMainWindow):
             data = {
                 "hwid": hwid,
                 "client": "BobcatProxy",
-                "version": "3.3",
+                "version": "3.4",
                 "timestamp": datetime.now().isoformat()
             }
             json_data = json.dumps(data).encode('utf-8')
@@ -7904,7 +7969,7 @@ class XrayClient(QMainWindow):
         doh_status = "включён" if doh_settings.get("enabled") else "выключен"
         QMessageBox.information(
             self, fix_emojis("О программе"),
-            fix_emojis(f"Bobcat Proxy 3.3    \n\n"
+            fix_emojis(f"Bobcat Proxy 3.4    \n\n"
                        f"Клиент для Xray-core с поддержкой:\n"
                        f"• VLESS/VMess/Trojan\n"
                        f"• Hysteria / Hysteria2\n"
@@ -8530,6 +8595,13 @@ class XrayClient(QMainWindow):
             config = json.loads(key_string)
             if "outbounds" in config and "inbounds" in config:
                 self.append_log(fix_emojis("📄 Загружен JSON конфиг"))
+                # v26.12.22: нормализуем старый формат перед передачей ядру
+                try:
+                    for warning in migrate_outbounds(config):
+                        self.append_log(fix_emojis(f"⚠️ {warning}"))
+                except ValueError as e:
+                    self.append_log(fix_emojis(f"❌ {e}"))
+                    return False
                 config["log"] = {"loglevel": self._get_xray_loglevel()}
                 if "routing" not in config:
                     config["routing"] = {}
@@ -8555,113 +8627,27 @@ class XrayClient(QMainWindow):
         return False
 
     def _parse_hysteria(self, key_string):
-        try:
-            from urllib.parse import urlparse, parse_qs
-            parsed = urlparse(key_string)
-            if not parsed.hostname or not parsed.port:
-                raise ValueError("Invalid Hysteria URL: missing host or port")
-            host = parsed.hostname
-            port = parsed.port
-            params = parse_qs(parsed.query)
-            get = lambda n, d='': params.get(n, [d])[0]
-            auth = get('auth', '')
-            peer = get('peer', '') or host
-            insecure = get('insecure', '0') == '1'
-            up = get('up', '10')
-            down = get('down', '50')
-            obfs = get('obfs', '')
-            obfs_password = get('obfs-password', '')
-            if insecure:
-                warning_msg = ("Из соображений безопасности, запуск конфига с insecure=true невозможен. "
-                               "Использование insecure подвергает ваш трафик риску перехвата. "
-                               "Обратитесь к VPN-провайдеру за безопасной конфигурацией.")
-                self.append_log(fix_emojis(f"🔴 {warning_msg}"))
-                return False
-            stream_settings = {
-                "network": "udp",
-                "security": "tls",
-                "tlsSettings": {
-                    "allowInsecure": False,
-                    "serverName": peer,
-                    "fingerprint": "chrome"
-                }
-            }
-            if obfs:
-                stream_settings["hysteriaSettings"] = {
-                    "obfs": obfs,
-                    "obfsPassword": obfs_password
-                }
-            outbound_settings = {
-                "servers": [{
-                    "address": host,
-                    "port": port,
-                    "auth": auth,
-                    "up": up,
-                    "down": down
-                }]
-            }
-            return self._build_config(
-                outbound_settings,
-                stream_settings,
-                f"{host}:{port} (Hysteria)",
-                protocol="hysteria"
-            )
-        except Exception as e:
-            self.append_log(fix_emojis(f"❌ Hysteria ошибка: {e}"))
-            return False
+        self.append_log(fix_emojis("❌ Hysteria v1 не поддерживается Xray-core, нужен ключ hysteria2://"))
+        return False
 
     def _parse_hysteria2(self, key_string):
         try:
-            from urllib.parse import urlparse, parse_qs
-            parsed = urlparse(key_string)
+            parsed = urllib.parse.urlparse(key_string)
             if not parsed.hostname or not parsed.port:
                 raise ValueError("Invalid Hysteria2 URL: missing host or port")
-            host = parsed.hostname
-            port = parsed.port
-            params = parse_qs(parsed.query)
+            params = urllib.parse.parse_qs(parsed.query)
             get = lambda n, d='': params.get(n, [d])[0]
-            auth = parsed.username or ''
-            peer = get('peer', '') or host
-            insecure = get('insecure', '0') == '1'
-            up = get('up', '10')
-            down = get('down', '50')
-            obfs = get('obfs', '')
-            obfs_password = get('obfs-password', '')
-            sni = get('sni', peer)
-            if insecure:
+            if get('insecure', '0') == '1':
                 warning_msg = ("Из соображений безопасности, запуск конфига с insecure=true невозможен. "
                                "Использование insecure подвергает ваш трафик риску перехвата.")
                 self.append_log(fix_emojis(f"🔴 {warning_msg}"))
                 return False
-            stream_settings = {
-                "network": "udp",
-                "security": "tls",
-                "tlsSettings": {
-                    "allowInsecure": False,
-                    "serverName": sni,
-                    "fingerprint": "chrome"
-                }
-            }
-            if obfs:
-                stream_settings["hysteria2Settings"] = {
-                    "obfs": obfs,
-                    "obfsPassword": obfs_password
-                }
-            outbound_settings = {
-                "servers": [{
-                    "address": host,
-                    "port": port,
-                    "auth": auth,
-                    "up": up,
-                    "down": down
-                }]
-            }
-            return self._build_config(
-                outbound_settings,
-                stream_settings,
-                f"{host}:{port} (Hysteria2)",
-                protocol="hysteria2"
-            )
+            host, port = parsed.hostname, parsed.port
+            auth = urllib.parse.unquote(parsed.netloc.rsplit('@', 1)[0]) if '@' in parsed.netloc else get('auth')
+            settings, stream = build_hysteria2_parts(
+                host, port, auth, get('sni') or get('peer') or host,
+                get('up'), get('down'), get('obfs'), get('obfs-password'))
+            return self._build_config(settings, stream, f"{host}:{port} (Hysteria2)", protocol="hysteria")
         except Exception as e:
             self.append_log(fix_emojis(f"❌ Hysteria2 ошибка: {e}"))
             return False
@@ -8721,8 +8707,10 @@ class XrayClient(QMainWindow):
             elif net == "tcp" and get('headerType') == 'http':
                 stream["tcpSettings"] = {"header": {"type": "http", "request": {
                     "path": [path], "headers": {"Host": [host]}}}}
-            outbound = {"vnext": [{"address": address, "port": port, "users": [{
-                "id": uuid, "encryption": "none", "flow": flow if flow else None}]}]}
+            # v26.12.22: плоские settings без vnext/users
+            outbound = {"address": address, "port": port, "id": uuid, "encryption": "none"}
+            if flow:
+                outbound["flow"] = flow
             return self._build_config(outbound, stream, f"{address}:{port} (VLESS)")
         except Exception as e:
             self.append_log(fix_emojis(f"❌ VLESS ошибка: {e}"))
@@ -8745,7 +8733,6 @@ class XrayClient(QMainWindow):
             address = vmess.get('add', '')
             port = int(vmess.get('port', 443))
             uuid = vmess.get('id', '')
-            aid = int(vmess.get('aid', 0))
             net = vmess.get('net', 'tcp')
             sni = vmess.get('sni', '') or vmess.get('host', '') or address
             fp = vmess.get('fp', 'chrome')
@@ -8766,9 +8753,9 @@ class XrayClient(QMainWindow):
             elif net == "tcp" and vmess.get('type') == 'http':
                 stream["tcpSettings"] = {"header": {"type": "http", "request": {
                     "path": [vmess.get('path', '/')], "headers": {"Host": [vmess.get('host', address)]}}}}
-            outbound = {"vnext": [{"address": address, "port": port, "users": [{
-                "id": uuid, "alterId": aid, "security": "auto"}]}]}
-            return self._build_config(outbound, stream, f"{address}:{port} (VMESS)")
+            # v26.12.22: плоские settings; alterId больше не используется
+            outbound = {"address": address, "port": port, "id": uuid, "security": "auto"}
+            return self._build_config(outbound, stream, f"{address}:{port} (VMESS)", protocol="vmess")
         except Exception as e:
             self.append_log(fix_emojis(f"❌ VMESS ошибка: {e}"))
             return False
@@ -8823,8 +8810,7 @@ class XrayClient(QMainWindow):
             elif net == "tcp" and get('headerType') == 'http':
                 stream["tcpSettings"] = {"header": {"type": "http", "request": {
                     "path": [path] if path else ["/"], "headers": {"Host": [host] if host else [address]}}}}
-            outbound = {"servers": [{"address": address, "port": port, "password": password,
-                                     "flow": get('flow')}]}
+            outbound = {"address": address, "port": port, "password": password}  # v26.12.22: без servers и flow
             return self._build_config(outbound, stream, f"{address}:{port} (Trojan)", protocol="trojan")
         except Exception as e:
             self.append_log(fix_emojis(f"❌ Trojan ошибка: {e}"))
@@ -8834,9 +8820,9 @@ class XrayClient(QMainWindow):
 
     def _build_config(self, outbound_settings, stream_settings, server_info, protocol="vless"):
         proto_map = {
+            "vmess": "vmess",   # исправлено: раньше VMess запускался как VLESS
             "trojan": "trojan",
-            "hysteria": "hysteria",
-            "hysteria2": "hysteria2"
+            "hysteria": "hysteria"
         }
         outbound_proto = proto_map.get(protocol, "vless")
         routing_rules = self._build_routing_rules(self.current_tunnel_mode)
@@ -8849,7 +8835,7 @@ class XrayClient(QMainWindow):
                                        "routeOnly": False, "metadataOnly": False}}],
             "outbounds": [
                 {"protocol": outbound_proto, "tag": "proxy", "settings": outbound_settings,
-                 "streamSettings": stream_settings, "mux": {"enabled": False, "concurrency": -1}},
+                 "streamSettings": stream_settings},
                 {"protocol": "freedom", "tag": "direct"},
                 {"protocol": "blackhole", "tag": "block"}
             ],
@@ -9054,7 +9040,7 @@ class XrayClient(QMainWindow):
         if is_active:
             self.btn_power.setText(fix_emojis("ВЫКЛЮЧИТЬ"))
             self.btn_power.setStyleSheet(self.btn_power_off_style)
-            self.setWindowTitle(fix_emojis("Bobcat Proxy 3.3 - ВКЛЮЧЕН"))
+            self.setWindowTitle(fix_emojis("Bobcat Proxy 3.4 - ВКЛЮЧЕН"))
             self.key_selector_all.setEnabled(False)
             self.key_selector_manual.setEnabled(False)
             self.key_selector_sub.setEnabled(False)
@@ -9076,7 +9062,7 @@ class XrayClient(QMainWindow):
                 QPushButton { background-color:#00F267;color:white;border-radius:75px;
                     font-size:20px;font-weight:bold;border:4px solid #27ae60; }
                 QPushButton:hover { background-color:#27ae60; }""")
-            self.setWindowTitle(fix_emojis("Bobcat Proxy 3.3 - Прокси отключен"))
+            self.setWindowTitle(fix_emojis("Bobcat Proxy 3.4 - Прокси отключен"))
             self.key_selector_all.setEnabled(True)
             self.key_selector_manual.setEnabled(True)
             self.key_selector_sub.setEnabled(True)
