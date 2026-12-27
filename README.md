@@ -35,17 +35,17 @@
 
 | ОС / Платформа | Архитектура | Ссылка для скачивания |
 | :--- | :---: | :---: |
-| 🪟 **Windows** | AMD64 | [Скачать .exe](https://github.com/STBobcat/Bobcat-Proxy-xray/releases/download/bobcat3.3/bobcat_proxy_3.3_win_amd64.exe) <br>![Windows](https://img.shields.io/badge/Windows-0078D6?style=flat&logo=windows&logoColor=white) |
-| 🐧 **Linux (Debian/Ubuntu)** | AMD64 | [Скачать .deb](https://github.com/STBobcat/Bobcat-Proxy-xray/releases/download/bobcat3.3/bobcat_proxy_3.3_debian_amd64.deb) <br>![Debian](https://img.shields.io/badge/Debian-A81D33?style=flat&logo=debian&logoColor=white) |
-| 🐧 **Linux (Generic Binary)** | AMD64 | [Скачать бинарник](https://github.com/STBobcat/Bobcat-Proxy-xray/releases/download/bobcat3.3/bobcat_proxy_3.3_linux_amd64) <br>![Linux](https://img.shields.io/badge/Linux-FCC624?style=flat&logo=linux&logoColor=black) |
-| 🚩 **FreeBSD** | AMD64 | [Скачать бинарник](https://github.com/STBobcat/Bobcat-Proxy-xray/releases/download/bobcat3.3/bobcat_proxy_3.3_freebsd_amd64) <br>![FreeBSD](https://img.shields.io/badge/FreeBSD-8C0000?style=flat&logo=freebsd&logoColor=white) |
+| 🪟 **Windows** | AMD64 | [Скачать .exe](https://github.com/STBobcat/Bobcat-Proxy-xray/releases/download/bobcat3.4/bobcatproxy_3.4_win_amd64.exe) <br>![Windows](https://img.shields.io/badge/Windows-0078D6?style=flat&logo=windows&logoColor=white) |
+| 🐧 **Linux (Debian/Ubuntu)** | AMD64 | [Скачать .deb](https://github.com/STBobcat/Bobcat-Proxy-xray/releases/download/bobcat3.4/bobcatproxy_3.4_debian_amd64.deb) <br>![Debian](https://img.shields.io/badge/Debian-A81D33?style=flat&logo=debian&logoColor=white) |
+| 🐧 **Linux (Fedora\RHEL)** | AMD64 | [Скачать .rpm](https://github.com/STBobcat/Bobcat-Proxy-xray/releases/download/bobcat3.4/bobcatproxy_3.4_fedora_amd64.rpm) <br>![Fedora](https://img.shields.io/badge/Fedora-51A2DA?style=flat&logo=fedora&logoColor=white) |
+
 
 ---
 
 ## 💻 Системные требования
-- **Linux:** `glibc` версии 2.41 и выше *(минимальная)*. Для Fedora Linux `glibc` 2.44 и выше *(Примечание: при необходимости требования можно понизить путем самостоятельной компиляции через `PyInstaller`)*.
+- **Linux:** `glibc` версии 2.41 и выше для Debian\Ubuntu. Для Fedora Linux `glibc` 2.44 и выше *(Примечание: при необходимости требования можно понизить путем самостоятельной компиляции через `PyInstaller`)*.
 - **Windows:** Windows 10 (22H2) или новее *(на более ранних версиях работа не гарантируется , но возможна )*.
-- **FreeBSD:** FreeBSD 15.1 и новее ( если выйдет )
+- **FreeBSD:** Нет чётких требований . Билд собираете сами . 
 
 ---
 
